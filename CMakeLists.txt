@@ -7,11 +7,22 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum macOS deployment version")
 
-set(JUCE_DIR "$ENV{HOME}/JUCE" CACHE PATH "Path to the JUCE repository")
+set(JUCE_DIR "$ENV{HOME}/JUCE" CACHE PATH "Path to a local JUCE checkout (fetched automatically if missing)")
 set(AM_FORMATS VST3 CACHE STRING "Plugin formats to build (e.g. \"VST3;AU\")")
 option(AM_COPY_PLUGINS "Copy built plugins to the user plugin folders" ON)
 
-add_subdirectory("${JUCE_DIR}" JUCE)
+if(EXISTS "${JUCE_DIR}/CMakeLists.txt")
+    add_subdirectory("${JUCE_DIR}" JUCE)
+else()
+    include(FetchContent)
+    message(STATUS "JUCE not found at ${JUCE_DIR}: fetching JUCE 8.0.12")
+    FetchContent_Declare(JUCE
+        GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+        GIT_TAG 8.0.12
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(JUCE)
+    set(JUCE_DIR "${juce_SOURCE_DIR}" CACHE PATH "" FORCE)
+endif()
 
 # Sources shared by both plugins (the shared-memory bus)
 set(AM_SHARED_SOURCES
