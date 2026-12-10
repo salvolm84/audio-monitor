@@ -1,4 +1,5 @@
 #include "SourceTile.h"
+#include "LoudnessReport.h"
 #include "Shared/Theme.h"
 
 namespace am
@@ -79,20 +80,146 @@ namespace
         return theme::text;
     }
 
-    juce::ColourGradient meterGradient (juce::Rectangle<float> bar, float alpha)
+    /** Scale of the Meters view for one meter standard (values in the standard's units). */
+    struct MeterScale
+    {
+        float minU = 0.0f, maxU = 1.0f;                       // displayed range
+        float greenTo = 0.0f, warnAt = 0.0f, badAt = 0.0f;    // colour zones
+        float offset = 0.0f;            // units = dBFS - offset ...
+        bool bbcMarks = false;          // ... or BBC marks: 4 = -18 dBFS, 4 dB per mark
+        bool showPeak = false, loudnessBars = false;
+        juce::String readout;
+        std::vector<std::pair<float, juce::String>> ticks;
+
+        float toUnits (float dbfs) const noexcept
+        {
+            if (dbfs <= -99.0f)
+                return minU - 1.0f;
+
+            return bbcMarks ? (dbfs + 18.0f) / 4.0f + 4.0f : dbfs - offset;
+        }
+
+        float norm (float units) const noexcept   { return juce::jlimit (0.0f, 1.0f, (units - minU) / (maxU - minU)); }
+
+        static MeterScale range (float lo, float hi, float green, float warn, float bad)
+        {
+            MeterScale m;
+            m.minU = lo; m.maxU = hi;
+            m.greenTo = green; m.warnAt = warn; m.badAt = bad;
+            return m;
+        }
+    };
+
+    MeterScale meterScale (MeterStandard st)
+    {
+        const auto ticks = [] (std::initializer_list<float> values, bool plusSign, const char* zeroLabel = nullptr)
+        {
+            std::vector<std::pair<float, juce::String>> t;
+
+            for (float v : values)
+            {
+                juce::String label = juce::approximatelyEqual (v, 0.0f) && zeroLabel != nullptr ? juce::String (zeroLabel)
+                                   : ((plusSign && v > 0.0f ? "+" : "") + juce::String (juce::roundToInt (v)));
+                t.push_back ({ v, label });
+            }
+
+            return t;
+        };
+
+        auto s = MeterScale::range (kMeterMinDb, kMeterMaxDb, -18.0f, -9.0f, -3.0f);
+
+        switch (st)
+        {
+            case MeterStandard::vu:
+                s = MeterScale::range (-20.0f, 3.0f, -3.0f, -1.0f, 0.0f);
+                s.offset = -18.0f;
+                s.readout = "VU";
+                s.ticks = ticks ({ 3, 2, 1, 0, -1, -2, -3, -5, -7, -10, -20 }, true);
+                break;
+
+            case MeterStandard::ppmEbu:
+                s = MeterScale::range (-12.0f, 12.0f, 0.0f, 4.0f, 9.0f);
+                s.offset = -18.0f;
+                s.readout = "PPM (rel. TEST)";
+                s.ticks = ticks ({ 12, 8, 4, 0, -4, -8, -12 }, true, "TEST");
+                break;
+
+            case MeterStandard::ppmBbc:
+                s = MeterScale::range (0.0f, 7.0f, 4.0f, 6.0f, 6.25f);
+                s.bbcMarks = true;
+                s.readout = "PPM mark";
+                s.ticks = ticks ({ 7, 6, 5, 4, 3, 2, 1 }, false);
+                break;
+
+            case MeterStandard::ppmDin:
+                s = MeterScale::range (-50.0f, 5.0f, -10.0f, -3.0f, 0.0f);
+                s.offset = -9.0f;
+                s.readout = "PPM (dB)";
+                s.ticks = ticks ({ 5, 0, -5, -10, -20, -30, -40, -50 }, true);
+                break;
+
+            case MeterStandard::k20:
+            case MeterStandard::k14:
+            case MeterStandard::k12:
+            {
+                const float k = st == MeterStandard::k20 ? 20.0f : (st == MeterStandard::k14 ? 14.0f : 12.0f);
+                s = MeterScale::range (-k - 20.0f, k, 0.0f, 4.0f, 8.0f);
+                s.offset = -k;
+                s.showPeak = true;
+                s.readout = st == MeterStandard::k20 ? "K-20" : (st == MeterStandard::k14 ? "K-14" : "K-12");
+
+                for (float v = k; v >= -k - 20.0f; v -= 4.0f)
+                    s.ticks.push_back ({ v, (v > 0 ? "+" : "") + juce::String (juce::roundToInt (v)) });
+
+                break;
+            }
+
+            case MeterStandard::digital:
+            case MeterStandard::numStandards:
+                s = MeterScale::range (kMeterMinDb, kMeterMaxDb, -18.0f, -9.0f, -3.0f);
+                s.showPeak = true;
+                s.loudnessBars = true;
+                s.ticks = ticks ({ 6, 0, -6, -12, -18, -24, -36, -48, -60 }, false);
+                break;
+        }
+
+        return s;
+    }
+
+    /** Main bar value (dBFS-equivalent) for a channel under a meter standard. */
+    float meterValue (MeterStandard st, const SourceSnapshot& s, int c)
+    {
+        switch (st)
+        {
+            case MeterStandard::vu:     return s.vuDb[c];
+            case MeterStandard::ppmEbu:
+            case MeterStandard::ppmBbc: return s.ppm2Db[c];
+            case MeterStandard::ppmDin: return s.ppm1Db[c];
+            case MeterStandard::digital:
+            case MeterStandard::k20:
+            case MeterStandard::k14:
+            case MeterStandard::k12:
+            case MeterStandard::numStandards: break;
+        }
+
+        return s.rmsDb[c];
+    }
+
+    juce::ColourGradient meterGradient (juce::Rectangle<float> bar, float alpha, const MeterScale& sc)
     {
         juce::ColourGradient grad (theme::good.withAlpha (alpha), 0.0f, bar.getBottom(),
                                    theme::bad.withAlpha (alpha), 0.0f, bar.getY(), false);
         // gradient runs bottom (0) -> top (1), i.e. exactly the meter's normalised scale
-        grad.addColour ((double) meterNorm (-18.0f), theme::good.withAlpha (alpha));
-        grad.addColour ((double) meterNorm (-9.0f), theme::warn.withAlpha (alpha));
-        grad.addColour ((double) meterNorm (-3.0f), theme::bad.withAlpha (alpha));
+        grad.addColour ((double) sc.norm (sc.greenTo), theme::good.withAlpha (alpha));
+        grad.addColour ((double) sc.norm (sc.warnAt), theme::warn.withAlpha (alpha));
+        grad.addColour ((double) sc.norm (sc.badAt), theme::bad.withAlpha (alpha));
         return grad;
     }
 
-    /** Vertical peak/RMS bar with hold line and clip LED. */
-    void drawLevelBar (juce::Graphics& g, juce::Rectangle<float> bar, float peakDb, float holdDb, float rmsDb,
-                       bool clipped, bool showClip)
+    /** Vertical meter bar: main value (solid), optional peak (translucent) + hold line, clip LED.
+        NaN peak/hold = not shown. */
+    void drawLevelBar (juce::Graphics& g, juce::Rectangle<float> bar, const MeterScale& sc,
+                       float peakU, float holdU, float valueU, bool clipped, bool showClip)
     {
         if (showClip)
         {
@@ -105,18 +232,21 @@ namespace
         g.setColour (theme::background);
         g.fillRect (bar);
 
-        const auto yFor = [&bar] (float db) { return bar.getBottom() - bar.getHeight() * meterNorm (db); };
+        const auto yFor = [&] (float u) { return bar.getBottom() - bar.getHeight() * sc.norm (u); };
 
-        g.setGradientFill (meterGradient (bar, 0.45f));
-        g.fillRect (bar.withTop (yFor (peakDb)));
-
-        g.setGradientFill (meterGradient (bar, 1.0f));
-        g.fillRect (bar.withTop (yFor (rmsDb)));
-
-        if (holdDb > kMeterMinDb)
+        if (! std::isnan (peakU))
         {
-            g.setColour (holdDb >= 0.0f ? theme::bad : theme::text);
-            g.fillRect (bar.getX(), yFor (holdDb) - 1.0f, bar.getWidth(), 2.0f);
+            g.setGradientFill (meterGradient (bar, 0.45f, sc));
+            g.fillRect (bar.withTop (yFor (peakU)));
+        }
+
+        g.setGradientFill (meterGradient (bar, 1.0f, sc));
+        g.fillRect (bar.withTop (yFor (valueU)));
+
+        if (! std::isnan (holdU) && holdU > sc.minU)
+        {
+            g.setColour (holdU >= sc.badAt ? theme::bad : theme::text);
+            g.fillRect (bar.getX(), yFor (holdU) - 1.0f, bar.getWidth(), 2.0f);
         }
     }
 
@@ -172,14 +302,31 @@ void SourceTile::refresh (bool visible)
 
         if (view == ViewMode::spectrum)   parts = SourceSnapshot::spectrum;
         else if (view == ViewMode::scope) parts = SourceSnapshot::scope;
+        else if (view == ViewMode::phase)
+        {
+            parts = SourceSnapshot::phase;
+            analyzer->requestPhase();
+        }
     }
 
-    analyzer->getSnapshot (snap, parts);
+    // playback sync: find the sample being heard on this source's own timeline
+    juce::int64 target = -1;
+
+    if (playbackActive && snap.sampleRate > 0.0)
+        target = analyzer->sampleForTimeline ((juce::int64) std::llround (playbackSeconds * snap.sampleRate));
+
+    synced = target >= 0;
+    analyzer->setDisplayDelay (synced ? (int) juce::jlimit<juce::int64> (0, SourceAnalyzer::kRecentSize, snap.newestSample - target) : 0);
+    analyzer->getSnapshot (snap, parts, target);
+    liveEnd = synced ? juce::jmin (target, snap.newestSample) : snap.newestSample;
 
     if (displayName.isEmpty())
         displayName = snap.label;
 
-    if (visible)
+    // sources that aren't receiving audio change little: repaint them at ~4 fps
+    idleFrames = (snap.receiving || ! snap.alive) ? 0 : idleFrames + 1;
+
+    if (visible && (idleFrames == 0 || idleFrames % 8 == 1))
         repaint();
 }
 
@@ -192,20 +339,20 @@ TimeView& SourceTile::getTimeView()
 bool SourceTile::isTimeBasedView() const
 {
     const auto view = getEffectiveView();
-    return view == ViewMode::waveform || view == ViewMode::loudness;
+    return view == ViewMode::waveform || view == ViewMode::loudness || view == ViewMode::spectrogram;
 }
 
 double SourceTile::getEndSample (const TimeView& v)
 {
     if (! v.held)
-        return (double) snap.newestSample;
+        return (double) liveEnd;
 
     // Anchor the hold once on this source's own timeline; afterwards only the user's
     // scrolling moves it, so a held view is perfectly still.
     if (anchorHoldId != v.holdId)
     {
         anchorHoldId = v.holdId;
-        anchorSample = (double) snap.newestSample - (TimeView::nowMs() - v.holdEndMs) * snap.sampleRate / 1000.0;
+        anchorSample = (double) liveEnd - (TimeView::nowMs() - v.holdEndMs) * snap.sampleRate / 1000.0;
         anchorHoldEndMs = v.holdEndMs;
     }
 
@@ -293,6 +440,8 @@ void SourceTile::paint (juce::Graphics& g)
         case ViewMode::spectrum: drawSpectrum (g, body); break;
         case ViewMode::loudness: drawLoudness (g, body); break;
         case ViewMode::scope:    drawScope    (g, body); break;
+        case ViewMode::spectrogram: drawSpectrogram (g, body); break;
+        case ViewMode::phase:    drawPhase    (g, body); break;
         case ViewMode::numModes: break;
     }
 
@@ -320,7 +469,39 @@ void SourceTile::paint (juce::Graphics& g)
     }
 }
 
+void SourceTile::drawCached (juce::Graphics& g, CachedLayer& layer, juce::Rectangle<int> area, const juce::String& key,
+                             const std::function<void (juce::Graphics&)>& draw)
+{
+    if (area.isEmpty())
+        return;
+
+    const float scale = juce::jmax (1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+    const int w = (int) std::ceil ((float) area.getWidth() * scale), h = (int) std::ceil ((float) area.getHeight() * scale);
+
+    if (layer.key != key || ! juce::approximatelyEqual (layer.scale, scale) || layer.image.getWidth() != w || layer.image.getHeight() != h)
+    {
+        layer.image = juce::Image (juce::Image::ARGB, w, h, true);
+        juce::Graphics ig (layer.image);
+        ig.addTransform (juce::AffineTransform::translation ((float) -area.getX(), (float) -area.getY()).scaled (scale));
+        draw (ig);
+        layer.key = key;
+        layer.scale = scale;
+    }
+
+    g.drawImage (layer.image, area.toFloat());
+}
+
 void SourceTile::drawHeader (juce::Graphics& g, juce::Rectangle<int> r)
+{
+    juce::String key;
+    key << displayName << '|' << (int) snap.alive << (int) snap.rendering << (int) snap.receiving << '|' << snap.sampleRate << '|'
+        << snap.numChannels << '|' << snap.location << '|' << snap.virtualDescription << '|' << (int) snap.isVirtual << '|'
+        << (int) getEffectiveView() << (int) monitor.getSettings().viewMode << '|' << (int) snap.colour.getARGB() << '|' << r.toString();
+
+    drawCached (g, headerLayer, r, key, [this, r] (juce::Graphics& lg) { drawHeaderContent (lg, r); });
+}
+
+void SourceTile::drawHeaderContent (juce::Graphics& g, juce::Rectangle<int> r)
 {
     g.setColour (theme::panelRaised);
     g.fillRect (r);
@@ -345,6 +526,7 @@ void SourceTile::drawHeader (juce::Graphics& g, juce::Rectangle<int> r)
     juce::Colour statusColour;
 
     if (! snap.alive)          { status = "offline"; statusColour = theme::bad; }
+    else if (snap.rendering)   { status = "render";  statusColour = theme::warn; }
     else if (! snap.receiving) { status = "idle";    statusColour = theme::textDim; }
     else                       { status = "live";    statusColour = theme::good; }
 
@@ -406,6 +588,12 @@ void SourceTile::drawHeader (juce::Graphics& g, juce::Rectangle<int> r)
         g.setColour (theme::textDim);
         g.drawText ("= " + snap.virtualDescription, rest, juce::Justification::centredLeft, true);
     }
+    else if (! snap.isVirtual && snap.location.isNotEmpty() && rest.getWidth() > 50)
+    {
+        g.setFont (theme::font (11.0f));
+        g.setColour (theme::textDim);
+        g.drawText (snap.location, rest, juce::Justification::centredLeft, true);
+    }
 }
 
 //==============================================================================
@@ -441,7 +629,10 @@ void SourceTile::drawCorrelationBar (juce::Graphics& g, juce::Rectangle<int> r)
 void SourceTile::drawMeters (juce::Graphics& g, juce::Rectangle<int> r)
 {
     auto area = r.reduced (10, 8);
-    const float target = monitor.getSettings().loudnessTarget;
+    const auto& settings = monitor.getSettings();
+    const float target = settings.loudnessTarget;
+    const auto standard = settings.meterStandard;
+    const auto sc = meterScale (standard);
 
     if (snap.hasCorrelation && area.getHeight() > 110)
     {
@@ -460,38 +651,49 @@ void SourceTile::drawMeters (juce::Graphics& g, juce::Rectangle<int> r)
     const bool showScale = area.getWidth() > 90 && area.getHeight() > 70;
     auto labelRow = area.removeFromBottom (14);
     if (showScale)
-        area.removeFromLeft (26);
+        area.removeFromLeft (30);
 
     const int nch = juce::jmax (1, snap.numChannels);
-    const int numBars = nch + 2;
-    const int gap = 4, groupGap = 10;
-    const int barWidth = juce::jlimit (6, 56, (area.getWidth() - (numBars - 2) * gap - groupGap) / numBars);
-    const int groupWidth = numBars * barWidth + (numBars - 2) * gap + groupGap;
+    const int numLufsBars = sc.loudnessBars ? 2 : 0;
+    const int numBars = nch + numLufsBars;
+    const int gap = 4, groupGap = numLufsBars > 0 ? 10 : 0;
+    const int barWidth = juce::jlimit (6, 56, (area.getWidth() - (numBars - 1) * gap - groupGap) / numBars);
+    const int groupWidth = numBars * barWidth + (numBars - 1) * gap + groupGap;
 
     auto barsArea = area.withSizeKeepingCentre (juce::jmin (area.getWidth(), groupWidth), area.getHeight()).toFloat();
-    const auto scale = showScale ? juce::Rectangle<int> (juce::roundToInt (barsArea.getX()) - 26, area.getY(), 26, area.getHeight())
-                                 : juce::Rectangle<int>();
+    const auto scaleArea = showScale ? juce::Rectangle<int> (juce::roundToInt (barsArea.getX()) - 30, area.getY(), 30, area.getHeight())
+                                     : juce::Rectangle<int>();
     const float meterTop = barsArea.getY() + 7.0f;   // aligned below the clip LEDs
     juce::Rectangle<float> meterRange (barsArea.getX(), meterTop, barsArea.getWidth(), barsArea.getBottom() - meterTop);
 
-    // dB scale
+    // scale (static: cached)
     if (showScale)
     {
-        g.setFont (theme::font (9.5f));
+        const auto layerArea = juce::Rectangle<int>::leftTopRightBottom (scaleArea.getX(), scaleArea.getY() - 6,
+                                                                         juce::roundToInt (barsArea.getRight()) + 1, scaleArea.getBottom() + 6);
+        juce::String key;
+        key << (int) standard << '|' << layerArea.toString() << '|' << meterRange.toString();
 
-        for (int db : { 6, 0, -6, -12, -18, -24, -36, -48, -60 })
+        drawCached (g, meterScaleLayer, layerArea, key, [&] (juce::Graphics& lg)
         {
-            const float y = meterRange.getBottom() - meterRange.getHeight() * meterNorm ((float) db);
+            lg.setFont (theme::font (9.5f));
+            float lastY = -100.0f;
 
-            if (meterRange.getHeight() < 140 && (db == -6 || db == -18 || db == -36))
-                continue;
+            for (const auto& [units, label] : sc.ticks)
+            {
+                const float y = meterRange.getBottom() - meterRange.getHeight() * sc.norm (units);
 
-            g.setColour (theme::textDim);
-            g.drawText (juce::String (db), juce::Rectangle<float> ((float) scale.getX(), y - 6.0f, (float) scale.getWidth() - 4.0f, 12.0f),
-                        juce::Justification::centredRight, false);
-            g.setColour (theme::grid.withAlpha (0.6f));
-            g.fillRect ((float) scale.getRight() - 2.0f, y, barsArea.getRight() - (float) scale.getRight() + 2.0f, 1.0f);
-        }
+                if (std::abs (y - lastY) < 11.0f)
+                    continue;   // too dense for this height
+
+                lastY = y;
+                lg.setColour (units >= sc.badAt ? theme::bad.withAlpha (0.8f) : theme::textDim);
+                lg.drawText (label, juce::Rectangle<float> ((float) scaleArea.getX(), y - 6.0f, (float) scaleArea.getWidth() - 4.0f, 12.0f),
+                             juce::Justification::centredRight, false);
+                lg.setColour (theme::grid.withAlpha (0.6f));
+                lg.fillRect ((float) scaleArea.getRight() - 2.0f, y, barsArea.getRight() - (float) scaleArea.getRight() + 2.0f, 1.0f);
+            }
+        });
     }
 
     float x = barsArea.getX();
@@ -501,7 +703,11 @@ void SourceTile::drawMeters (juce::Graphics& g, juce::Rectangle<int> r)
     for (int c = 0; c < nch; ++c)
     {
         juce::Rectangle<float> bar (x, barsArea.getY(), (float) barWidth, barsArea.getHeight());
-        drawLevelBar (g, bar, snap.peakDb[c], snap.holdDb[c], snap.rmsDb[c], snap.clipped[c], true);
+        const auto value = meterValue (standard, snap, c);
+        drawLevelBar (g, bar, sc,
+                      sc.showPeak ? sc.toUnits (snap.peakDb[c]) : std::numeric_limits<float>::quiet_NaN(),
+                      sc.showPeak ? sc.toUnits (snap.holdDb[c]) : std::numeric_limits<float>::quiet_NaN(),
+                      sc.toUnits (value), snap.clipped[c], true);
 
         g.setColour (theme::textDim);
         g.drawText (nch == 1 ? (barWidth >= 26 ? "Mono" : "C") : channelNames[c], juce::Rectangle<float> (x, (float) labelRow.getY(), (float) barWidth, 14.0f),
@@ -509,40 +715,56 @@ void SourceTile::drawMeters (juce::Graphics& g, juce::Rectangle<int> r)
         x += (float) (barWidth + gap);
     }
 
-    x += (float) (groupGap - gap);
-
-    const std::pair<const char*, float> lufsBars[] = { { "M", snap.momentary }, { "S", snap.shortTerm } };
-
-    for (const auto& [name, value] : lufsBars)
+    if (numLufsBars > 0)
     {
-        juce::Rectangle<float> bar (x, meterTop, (float) barWidth, meterRange.getHeight());
-        drawLoudnessBar (g, bar, value, target, loudnessColour (value, target).interpolatedWith (snap.colour, 0.3f));
+        x += (float) (groupGap - gap) + (float) gap;
+        x -= (float) gap;
 
-        g.setColour (theme::textDim);
-        g.drawText (name, juce::Rectangle<float> (x, (float) labelRow.getY(), (float) barWidth, 14.0f), juce::Justification::centred, false);
-        x += (float) (barWidth + gap);
+        const std::pair<const char*, float> lufsBars[] = { { "M", snap.momentary }, { "S", snap.shortTerm } };
+
+        for (const auto& [name, value] : lufsBars)
+        {
+            juce::Rectangle<float> bar (x, meterTop, (float) barWidth, meterRange.getHeight());
+            drawLoudnessBar (g, bar, value, target, loudnessColour (value, target).interpolatedWith (snap.colour, 0.3f));
+
+            g.setColour (theme::textDim);
+            g.drawText (name, juce::Rectangle<float> (x, (float) labelRow.getY(), (float) barWidth, 14.0f), juce::Justification::centred, false);
+            x += (float) (barWidth + gap);
+        }
     }
 
     // numeric readouts
     if (! numbers.isEmpty())
     {
         struct Row { juce::String name, value; juce::Colour colour; };
+        std::vector<Row> rows;
 
-        const auto peakText = nch > 1 ? formatDb (snap.holdDb[0]) + "  " + formatDb (snap.holdDb[1]) : formatDb (snap.holdDb[0]);
-        const auto rmsText  = nch > 1 ? formatDb (snap.rmsDb[0]) + "  " + formatDb (snap.rmsDb[1]) : formatDb (snap.rmsDb[0]);
+        const auto pair = [nch] (const juce::String& a, const juce::String& b) { return nch > 1 ? a + "  " + b : a; };
         const bool clip = snap.clipped[0] || snap.clipped[1];
 
-        const Row rows[] = {
-            { "Peak",       peakText, clip ? theme::bad : theme::text },
-            { "RMS",        rmsText, theme::text },
-            { "True peak",  formatDb (snap.truePeakMaxDb) + " dBTP", snap.truePeakMaxDb > -1.0f ? theme::bad : theme::text },
-            { "Momentary",  formatLufs (snap.momentary) + " LUFS", loudnessColour (snap.momentary, target) },
-            { "Short-term", formatLufs (snap.shortTerm) + " LUFS", loudnessColour (snap.shortTerm, target) },
-            { "Integrated", formatLufs (snap.integrated) + " LUFS", loudnessColour (snap.integrated, target) },
-            { "LRA",        juce::String (snap.loudnessRange, 1) + " LU", theme::text },
-        };
+        if (standard != MeterStandard::digital)
+        {
+            const auto fmt = [&] (int c)
+            {
+                const float u = sc.toUnits (meterValue (standard, snap, c));
+                return u <= sc.minU ? juce::String ("--") : juce::String (u, 1);
+            };
 
-        const int numRows = (int) std::size (rows);
+            const bool over = sc.toUnits (meterValue (standard, snap, 0)) >= sc.badAt
+                           || (nch > 1 && sc.toUnits (meterValue (standard, snap, 1)) >= sc.badAt);
+            rows.push_back ({ sc.readout, pair (fmt (0), fmt (1)), over ? theme::bad : theme::text });
+        }
+
+        rows.push_back ({ "Peak", pair (formatDb (snap.holdDb[0]), formatDb (snap.holdDb[1])), clip ? theme::bad : theme::text });
+        rows.push_back ({ "RMS", pair (formatDb (snap.rmsDb[0]), formatDb (snap.rmsDb[1])), theme::text });
+        rows.push_back ({ "True peak", formatDb (snap.truePeakMaxDb) + " dBTP",
+                          snap.truePeakMaxDb > settings.standard().maxTruePeak ? theme::bad : theme::text });
+        rows.push_back ({ "Momentary", formatLufs (snap.momentary) + " LUFS", loudnessColour (snap.momentary, target) });
+        rows.push_back ({ "Short-term", formatLufs (snap.shortTerm) + " LUFS", loudnessColour (snap.shortTerm, target) });
+        rows.push_back ({ "Integrated", formatLufs (snap.integrated) + " LUFS", loudnessColour (snap.integrated, target) });
+        rows.push_back ({ "LRA", juce::String (snap.loudnessRange, 1) + " LU", theme::text });
+
+        const int numRows = (int) rows.size();
         const int rowHeight = juce::jlimit (12, 22, numbers.getHeight() / numRows);
         auto rowArea = numbers.withHeight (rowHeight * numRows).withY (numbers.getY());
 
@@ -630,14 +852,43 @@ void SourceTile::drawWaveform (juce::Graphics& g, juce::Rectangle<int> r)
             {
                 const float mid = plot.getY() + laneHeight * ((float) lane + 0.5f);
                 const float half = laneHeight * 0.5f - 1.0f;
-                juce::RectangleList<float> peaks;
+                // one filled outline per run of valid columns (much cheaper than per-column rects)
+                juce::Path envelope;
+                int runStart = -1;
+
+                const auto flush = [&] (int end)
+                {
+                    if (runStart < 0)
+                        return;
+
+                    envelope.startNewSubPath (plot.getX() + (float) runStart, envelopeTop[(size_t) runStart]);
+
+                    for (int x = runStart + 1; x < end; ++x)
+                        envelope.lineTo (plot.getX() + (float) x + 0.5f, envelopeTop[(size_t) x]);
+
+                    envelope.lineTo (plot.getX() + (float) end, envelopeTop[(size_t) end - 1]);
+                    envelope.lineTo (plot.getX() + (float) end, envelopeBottom[(size_t) end - 1]);
+
+                    for (int x = end - 1; x > runStart; --x)
+                        envelope.lineTo (plot.getX() + (float) x + 0.5f, envelopeBottom[(size_t) x]);
+
+                    envelope.lineTo (plot.getX() + (float) runStart, envelopeBottom[(size_t) runStart]);
+                    envelope.closeSubPath();
+                    runStart = -1;
+                };
+
+                envelopeTop.resize ((size_t) width);
+                envelopeBottom.resize ((size_t) width);
 
                 for (int x = 0; x < width; ++x)
                 {
                     const auto& col = columns[(size_t) x];
 
                     if (! col.valid)
+                    {
+                        flush (x);
                         continue;
+                    }
 
                     float lo, hi;
 
@@ -646,12 +897,16 @@ void SourceTile::drawWaveform (juce::Graphics& g, juce::Rectangle<int> r)
                     else                  { lo = col.mn[0]; hi = col.mx[0]; }
 
                     const float yTop = mid - scaled (hi) * half;
-                    const float yBottom = mid - scaled (lo) * half;
-                    peaks.addWithoutMerging ({ plot.getX() + (float) x, yTop, 1.0f, juce::jmax (1.0f, yBottom - yTop) });
+                    envelopeTop[(size_t) x] = yTop;
+                    envelopeBottom[(size_t) x] = juce::jmax (yTop + 1.0f, mid - scaled (lo) * half);
+
+                    if (runStart < 0)
+                        runStart = x;
                 }
 
+                flush (width);
                 g.setColour (snap.colour.withAlpha (0.9f));
-                g.fillRectList (peaks);
+                g.fillPath (envelope);
             }
         }
         else
@@ -726,15 +981,26 @@ void SourceTile::drawSpectrum (juce::Graphics& g, juce::Rectangle<int> r)
         freqLabels.removeFromLeft (26);
     }
 
+    auto& settings = monitor.getSettings();
     const auto plot = area.toFloat();
     const double nyquist = snap.sampleRate > 0.0 ? snap.sampleRate * 0.5 : 24000.0;
     const double minF = 20.0, maxF = juce::jmin (20000.0, nyquist);
     const double logRange = std::log (maxF / minF);
-    const float tilt = monitor.getSettings().spectrumTilt;
+    const float tilt = settings.spectrumTilt;
+    const float smoothing = settings.spectrumSmoothing;
+
+    const SpectrumReference* reference = nullptr;
+
+    for (const auto& ref : settings.spectrumReferences)
+        if (ref.id == settings.activeReference)
+            reference = &ref;
+
+    const bool difference = settings.spectrumDifference && reference != nullptr;
+    const float yMin = difference ? -24.0f : kSpecMinDb, yMax = difference ? 24.0f : kSpecMaxDb;
 
     const auto xForFreq = [&] (double f) { return plot.getX() + plot.getWidth() * (float) (std::log (f / minF) / logRange); };
     const auto freqForX = [&] (float x) { return minF * std::exp (logRange * (double) ((x - plot.getX()) / plot.getWidth())); };
-    const auto yForDb   = [&] (float db) { return plot.getBottom() - plot.getHeight() * juce::jlimit (0.0f, 1.0f, (db - kSpecMinDb) / (kSpecMaxDb - kSpecMinDb)); };
+    const auto yForDb   = [&] (float db) { return plot.getBottom() - plot.getHeight() * juce::jlimit (0.0f, 1.0f, (db - yMin) / (yMax - yMin)); };
 
     // grid
     g.setFont (theme::font (9.5f));
@@ -759,7 +1025,9 @@ void SourceTile::drawSpectrum (juce::Graphics& g, juce::Rectangle<int> r)
         }
     }
 
-    for (float db = 0.0f; db >= kSpecMinDb; db -= 12.0f)
+    const float gridStep = difference ? 6.0f : 12.0f;
+
+    for (float db = yMax - std::fmod (yMax, gridStep); db >= yMin; db -= gridStep)
     {
         const float y = yForDb (db);
         g.setColour (theme::grid.withAlpha (juce::exactlyEqual (db, 0.0f) ? 0.9f : 0.5f));
@@ -768,7 +1036,8 @@ void SourceTile::drawSpectrum (juce::Graphics& g, juce::Rectangle<int> r)
         if (showLabels)
         {
             g.setColour (theme::textDim);
-            g.drawText (juce::String ((int) db), juce::Rectangle<float> ((float) dbLabels.getX(), y - 6.0f, (float) dbLabels.getWidth() - 4.0f, 12.0f),
+            g.drawText ((difference && db > 0 ? "+" : "") + juce::String ((int) db),
+                        juce::Rectangle<float> ((float) dbLabels.getX(), y - 6.0f, (float) dbLabels.getWidth() - 4.0f, 12.0f),
                         juce::Justification::centredRight, false);
         }
     }
@@ -776,19 +1045,20 @@ void SourceTile::drawSpectrum (juce::Graphics& g, juce::Rectangle<int> r)
     if (snap.spectrumDb.size() < 2 || snap.spectrumBinHz <= 0.0)
         return;
 
-    const float smoothing = monitor.getSettings().spectrumSmoothing;
-    const bool hasAverage = snap.averageEnabled && snap.spectrumAvgDb.size() > 1 && snap.spectrumAvgBinHz > 0.0;
-
-    /* Builds the curve for one set of bins.
+    /* Evaluates one set of bins at every plot step (dB, tilt applied).
        - Smoothing off: per-bin levels (sine-calibrated); interpolate when zoomed in, max of
          covered bins when zoomed out.
        - Smoothing on: fractional-octave BAND levels (RTA): power summed over
          [fc / 2^(w/2), fc * 2^(w/2)] and divided by the Hann ENBW (1.5 bins). Band levels
-         don't depend on the FFT size, so the live curve (4k FFT) and the average (16k FFT)
-         are directly comparable for tones and noise alike; pink noise reads flat. */
-    const auto buildCurve = [&] (const std::vector<float>& bins, double binHz)
+         don't depend on the FFT size, so the live curve (4k FFT), the average (16k FFT) and
+         references are directly comparable for tones and noise alike; pink noise reads flat. */
+    constexpr float step = 1.5f;
+    const int numPoints = juce::jmax (2, (int) (plot.getWidth() / step) + 1);
+
+    const auto evaluate = [&] (const std::vector<float>& bins, double binHz, std::vector<float>& out)
     {
         const int numBins = (int) bins.size();
+        out.resize ((size_t) numPoints);
 
         if (smoothing > 0.0f)
         {
@@ -806,9 +1076,12 @@ void SourceTile::drawSpectrum (juce::Graphics& g, juce::Rectangle<int> r)
             return bins[(size_t) i] + (bins[(size_t) i + 1] - bins[(size_t) i]) * (float) (k - i);
         };
 
-        const auto valueFor = [&] (double f0, double f1)
+        for (int p = 0; p < numPoints; ++p)
         {
+            const float x = plot.getX() + (float) p * step;
+            const double f0 = freqForX (x), f1 = freqForX (x + step);
             const double fc = std::sqrt (f0 * f1);
+            float value;
 
             if (smoothing > 0.0f)
             {
@@ -818,56 +1091,65 @@ void SourceTile::drawSpectrum (juce::Graphics& g, juce::Rectangle<int> r)
                 if (k1 - k0 >= 1.0)
                 {
                     // bin k covers [k - 0.5, k + 0.5): weight the band edges fractionally
-                    const auto cumulative = [&] (double x)
+                    const auto cumulative = [&] (double xb)
                     {
-                        x = juce::jlimit (0.0, (double) numBins, x + 0.5);
-                        const int i = juce::jmin ((int) x, numBins - 1);
-                        return spectrumPrefix[(size_t) i] + (x - i) * (spectrumPrefix[(size_t) i + 1] - spectrumPrefix[(size_t) i]);
+                        xb = juce::jlimit (0.0, (double) numBins, xb + 0.5);
+                        const int i = juce::jmin ((int) xb, numBins - 1);
+                        return spectrumPrefix[(size_t) i] + (xb - i) * (spectrumPrefix[(size_t) i + 1] - spectrumPrefix[(size_t) i]);
                     };
 
                     constexpr double hannEnbw = 1.5;
                     const double power = (cumulative (k1) - cumulative (k0)) / hannEnbw;
-                    return (float) (10.0 * std::log10 (juce::jmax (power, 1.0e-14)));
+                    value = (float) (10.0 * std::log10 (juce::jmax (power, 1.0e-14)));
                 }
+                else
+                {
+                    value = interpolate (fc / binHz);
+                }
+            }
+            else
+            {
+                const double k0 = f0 / binHz, k1 = f1 / binHz;
 
-                return interpolate (fc / binHz);
+                if (k1 - k0 < 1.0)
+                {
+                    value = interpolate (0.5 * (k0 + k1));
+                }
+                else
+                {
+                    value = -200.0f;
+
+                    for (int i = juce::jmax (0, (int) std::ceil (k0)); i <= juce::jmin (numBins - 1, (int) std::floor (k1)); ++i)
+                        value = juce::jmax (value, bins[(size_t) i]);
+                }
             }
 
-            const double k0 = f0 / binHz, k1 = f1 / binHz;
+            out[(size_t) p] = value + tilt * (float) std::log2 (fc / 1000.0);
+        }
+    };
 
-            if (k1 - k0 < 1.0)
-                return interpolate (0.5 * (k0 + k1));
+    const auto toPath = [&] (const std::vector<float>& values)
+    {
+        juce::Path path;
 
-            float best = -200.0f;
-
-            for (int i = juce::jmax (0, (int) std::ceil (k0)); i <= juce::jmin (numBins - 1, (int) std::floor (k1)); ++i)
-                best = juce::jmax (best, bins[(size_t) i]);
-
-            return best;
-        };
-
-        juce::Path line;
-        const float step = 1.5f;
-        bool started = false;
-
-        for (float x = plot.getX(); x <= plot.getRight(); x += step)
+        for (int p = 0; p < (int) values.size(); ++p)
         {
-            const double f0 = freqForX (x), f1 = freqForX (x + step);
-            const float db = valueFor (f0, f1) + tilt * (float) std::log2 (std::sqrt (f0 * f1) / 1000.0);
-            const float y = yForDb (db);
+            const float x = plot.getX() + (float) p * step;
+            const float v = difference ? values[(size_t) p] - curveRef[(size_t) p] : values[(size_t) p];
 
-            if (! started) { line.startNewSubPath (x, y); started = true; }
-            else           { line.lineTo (x, y); }
+            if (p == 0) path.startNewSubPath (x, yForDb (v));
+            else        path.lineTo (x, yForDb (v));
         }
 
-        return line;
+        return path;
     };
 
     const auto fillUnder = [&] (const juce::Path& line, float alpha)
     {
         juce::Path fill (line);
-        fill.lineTo (plot.getRight(), plot.getBottom());
-        fill.lineTo (plot.getX(), plot.getBottom());
+        const float base = difference ? yForDb (0.0f) : plot.getBottom();
+        fill.lineTo (plot.getRight(), base);
+        fill.lineTo (plot.getX(), base);
         fill.closeSubPath();
 
         g.setGradientFill (juce::ColourGradient (snap.colour.withAlpha (alpha), 0.0f, plot.getY(),
@@ -875,24 +1157,120 @@ void SourceTile::drawSpectrum (juce::Graphics& g, juce::Rectangle<int> r)
         g.fillPath (fill);
     };
 
-    const auto live = buildCurve (snap.spectrumDb, snap.spectrumBinHz);
+    // the average and reference curves change rarely: re-evaluate only when they or the geometry change
+    const int geometryKey = juce::String (juce::String (plot.getX()) + "/" + juce::String (plot.getWidth()) + "/"
+                                          + juce::String (smoothing) + "/" + juce::String (tilt)).hashCode();
+    const bool geometryChanged = geometryKey != curveCacheKey;
+    curveCacheKey = geometryKey;
+
+    if (reference != nullptr && (geometryChanged || refCacheId != reference->id || curveRef.size() != (size_t) numPoints))
+    {
+        evaluate (reference->db, reference->binHz, curveRef);
+        refCacheId = reference->id;
+    }
+
+    const bool hasAverage = snap.averageEnabled && snap.spectrumAvgDb.size() > 1 && snap.spectrumAvgBinHz > 0.0;
+    evaluate (snap.spectrumDb, snap.spectrumBinHz, curveLive);
+
+    juce::Graphics::ScopedSaveState clip (g);
+    g.reduceClipRegion (plot.toNearestInt());
+
+    // reference curve (absolute mode), dashed
+    if (reference != nullptr && ! difference)
+    {
+        juce::Path refPath;
+        const auto refLine = toPath (curveRef);
+        const float dashes[] = { 6.0f, 4.0f };
+        juce::PathStrokeType (1.4f).createDashedStroke (refPath, refLine, dashes, 2);
+        g.setColour (juce::Colours::white.withAlpha (0.7f));
+        g.fillPath (refPath);
+    }
 
     if (hasAverage)
     {
         // live spectrum faint in the background, the long-term average on top
         g.setColour (snap.colour.withAlpha (0.35f));
-        g.strokePath (live, juce::PathStrokeType (1.0f));
+        g.strokePath (toPath (curveLive), juce::PathStrokeType (1.0f));
 
-        const auto average = buildCurve (snap.spectrumAvgDb, snap.spectrumAvgBinHz);
+        if (geometryChanged || avgCacheVersion != snap.averageVersion || curveAvg.size() != (size_t) numPoints)
+        {
+            evaluate (snap.spectrumAvgDb, snap.spectrumAvgBinHz, curveAvg);
+            avgCacheVersion = snap.averageVersion;
+        }
+
+        const auto average = toPath (curveAvg);
         fillUnder (average, 0.28f);
         g.setColour (snap.averageFrozen ? snap.colour.interpolatedWith (theme::warn, 0.35f) : snap.colour);
-        g.strokePath (average, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved));
+        g.strokePath (average, juce::PathStrokeType (2.2f));
     }
     else
     {
+        const auto live = toPath (curveLive);
         fillUnder (live, 0.35f);
         g.setColour (snap.colour);
-        g.strokePath (live, juce::PathStrokeType (1.4f, juce::PathStrokeType::curved));
+        g.strokePath (live, juce::PathStrokeType (1.4f));
+    }
+
+    // overlays: other sources' curves (their average when available) in their own colours
+    juce::StringArray legend;
+    juce::Array<juce::Colour> legendColours;
+
+    if (findAnalyzer != nullptr)
+    {
+        const auto it = settings.spectrumOverlays.find (snap.instanceId);
+
+        if (it != settings.spectrumOverlays.end())
+        {
+            for (const auto& id : it->second)
+            {
+                auto other = findAnalyzer (id);
+
+                if (other == nullptr)
+                    continue;
+
+                other->getSnapshot (overlaySnap, SourceSnapshot::spectrum);
+                const bool otherAvg = overlaySnap.averageEnabled && overlaySnap.spectrumAvgDb.size() > 1 && overlaySnap.spectrumAvgBinHz > 0.0;
+
+                if (otherAvg)
+                    evaluate (overlaySnap.spectrumAvgDb, overlaySnap.spectrumAvgBinHz, curveOverlay);
+                else if (overlaySnap.spectrumDb.size() > 1 && overlaySnap.spectrumBinHz > 0.0)
+                    evaluate (overlaySnap.spectrumDb, overlaySnap.spectrumBinHz, curveOverlay);
+                else
+                    continue;
+
+                g.setColour (overlaySnap.colour.withAlpha (0.9f));
+                g.strokePath (toPath (curveOverlay), juce::PathStrokeType (1.4f));
+                legend.add (overlaySnap.label);
+                legendColours.add (overlaySnap.colour);
+            }
+        }
+    }
+
+    if (difference)
+    {
+        g.setColour (juce::Colours::white.withAlpha (0.6f));
+        g.fillRect (plot.getX(), yForDb (0.0f) - 0.5f, plot.getWidth(), 1.0f);
+    }
+
+    // legend (overlays / reference), bottom-left
+    if (plot.getHeight() > 80.0f && (! legend.isEmpty() || reference != nullptr))
+    {
+        g.setFont (theme::font (10.0f));
+        float y = plot.getBottom() - 16.0f;
+        const auto entry = [&] (const juce::String& text, juce::Colour colour)
+        {
+            g.setColour (colour);
+            g.fillRect (plot.getX() + 6.0f, y + 6.0f, 10.0f, 2.0f);
+            g.setColour (theme::text.withAlpha (0.85f));
+            g.drawText (text, juce::Rectangle<float> (plot.getX() + 20.0f, y, 220.0f, 14.0f), juce::Justification::centredLeft, true);
+            y -= 14.0f;
+        };
+
+        if (reference != nullptr)
+            entry ((difference ? "difference to: " : "reference: ") + reference->name, juce::Colours::white.withAlpha (0.7f));
+
+        for (int i = 0; i < legend.size(); ++i)
+            entry (legend[i], legendColours[i]);
     }
 
     // info badge: average / smoothing / tilt
@@ -908,7 +1286,7 @@ void SourceTile::drawSpectrum (juce::Graphics& g, juce::Rectangle<int> r)
             info.add ("avg since reset " + duration);
         else
         {
-            const int window = juce::roundToInt (std::abs (monitor.getSettings().spectrumAverageSeconds));
+            const int window = juce::roundToInt (std::abs (settings.spectrumAverageSeconds));
             info.add ("avg " + (window < 60 ? juce::String (window) + " s" : juce::String (window / 60) + " min"));
         }
     }
@@ -949,6 +1327,41 @@ void SourceTile::drawSpectrum (juce::Graphics& g, juce::Rectangle<int> r)
     }
 }
 
+void SourceTile::captureReference()
+{
+    if (! (snap.averageEnabled && snap.spectrumAvgDb.size() > 1))
+        return;
+
+    SpectrumReference ref;
+    ref.id = juce::Uuid().toDashedString();
+    ref.binHz = snap.spectrumAvgBinHz;
+    ref.db = snap.spectrumAvgDb;
+
+    auto* window = new juce::AlertWindow ("Capture spectrum reference",
+                                          "Save the current average spectrum of \"" + displayName + "\" as a reference curve.",
+                                          juce::MessageBoxIconType::NoIcon);
+    window->addTextEditor ("name", displayName + " " + juce::Time::getCurrentTime().formatted ("%H:%M"), "Name");
+    window->addButton ("Capture", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    window->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+
+    window->enterModalState (true, juce::ModalCallbackFunction::create (
+        [window, ref, safe = juce::Component::SafePointer<SourceTile> (this)] (int result) mutable
+        {
+            if (result != 1 || safe == nullptr)
+                return;
+
+            ref.name = window->getTextEditorContents ("name").trim();
+
+            if (ref.name.isEmpty())
+                ref.name = "Reference";
+
+            auto& s = safe->monitor.getSettings();
+            s.spectrumReferences.push_back (ref);
+            s.activeReference = ref.id;
+            safe->repaint();
+        }), true);
+}
+
 //==============================================================================
 void SourceTile::drawLoudness (juce::Graphics& g, juce::Rectangle<int> r)
 {
@@ -962,7 +1375,7 @@ void SourceTile::drawLoudness (juce::Graphics& g, juce::Rectangle<int> r)
     {
         const bool wide = top.getWidth() > 300;
         auto big = wide ? top.removeFromLeft (top.getWidth() / 2) : top.removeFromTop (top.getHeight() / 2);
-        const float bigSize = juce::jlimit (16.0f, 44.0f, (float) big.getHeight() * 0.55f);
+        const float bigSize = juce::jlimit (16.0f, 44.0f, ((float) big.getHeight() - 48.0f) / 1.1f);   // leaves room for caption, duration and PASS / FAIL
 
         g.setColour (theme::textDim);
         g.setFont (theme::font (10.5f));
@@ -979,9 +1392,35 @@ void SourceTile::drawLoudness (juce::Graphics& g, juce::Rectangle<int> r)
         g.setFont (theme::font (juce::jmax (11.0f, bigSize * 0.35f)));
         g.drawText ("LUFS", valueArea.withTrimmedLeft (textWidth + 6), juce::Justification::centredLeft, false);
 
-        g.setFont (theme::font (10.5f));
-        g.drawText (formatDuration (snap.loudnessSeconds) + "   target " + juce::String (juce::roundToInt (target)),
-                    big.removeFromTop (14), juce::Justification::centredLeft, false);
+        // duration + compliance with the selected delivery standard
+        {
+            const auto& standard = monitor.getSettings().standard();
+            auto line = big.removeFromTop (14);
+            g.setFont (theme::font (10.5f));
+            g.setColour (theme::textDim);
+            g.drawText (formatDuration (snap.loudnessSeconds) + "   " + standard.name, line, juce::Justification::centredLeft, true);
+
+            line = big.removeFromTop (17);
+
+            if (snap.loudnessSeconds >= 3.0 && line.getHeight() >= 12 && line.getWidth() > 100)
+            {
+                const auto drawBadge = [&] (const juce::String& badgeText, bool ok)
+                {
+                    g.setFont (theme::font (9.5f, true));
+                    const int w = juce::roundToInt (juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), badgeText)) + 10;
+                    auto r2 = line.removeFromLeft (w).reduced (0, 1).toFloat();
+                    g.setColour ((ok ? theme::good : theme::bad).withAlpha (0.85f));
+                    g.fillRoundedRectangle (r2, 2.5f);
+                    g.setColour (juce::Colours::black);
+                    g.drawText (badgeText, r2, juce::Justification::centred, false);
+                    line.removeFromLeft (4);
+                };
+
+                if (snap.integrated > -99.0f)
+                    drawBadge (integratedCompliant (snap, standard) ? "I PASS" : "I FAIL", integratedCompliant (snap, standard));
+                drawBadge (truePeakCompliant (snap, standard) ? "TP PASS" : "TP FAIL", truePeakCompliant (snap, standard));
+            }
+        }
 
         if (! wide)
             top.removeFromTop (4);
@@ -994,7 +1433,7 @@ void SourceTile::drawLoudness (juce::Graphics& g, juce::Rectangle<int> r)
             { "MOMENTARY",  formatLufs (snap.momentary),  loudnessColour (snap.momentary, target) },
             { "SHORT-TERM", formatLufs (snap.shortTerm),  loudnessColour (snap.shortTerm, target) },
             { "LRA (LU)",   juce::String (snap.loudnessRange, 1), theme::text },
-            { "TP (dBTP)", formatDb (snap.truePeakMaxDb), snap.truePeakMaxDb > -1.0f ? theme::bad : theme::text },
+            { "TP (dBTP)", formatDb (snap.truePeakMaxDb), snap.truePeakMaxDb > monitor.getSettings().standard().maxTruePeak ? theme::bad : theme::text },
             { "MAX M",      formatLufs (snap.maxMomentary), theme::text },
             { "MAX S",      formatLufs (snap.maxShortTerm), theme::text },
         };
@@ -1117,6 +1556,250 @@ void SourceTile::drawLoudness (juce::Graphics& g, juce::Rectangle<int> r)
 }
 
 //==============================================================================
+namespace
+{
+    /** Perceptual "magma"-like colour map, 256 entries. */
+    const juce::PixelRGB* spectrogramPalette()
+    {
+        static const auto table = []
+        {
+            std::array<juce::PixelRGB, 256> t {};
+            const juce::uint32 stops[] = { 0xff000004, 0xff1c1044, 0xff4f127b, 0xff812581, 0xffb5367a,
+                                           0xffe55064, 0xfffb8761, 0xfffec287, 0xfffcfdbf };
+            juce::ColourGradient grad (juce::Colour (stops[0]), 0.0f, 0.0f, juce::Colour (stops[8]), 1.0f, 0.0f, false);
+
+            for (int i = 1; i < 8; ++i)
+                grad.addColour (i / 8.0, juce::Colour (stops[i]));
+
+            for (int i = 0; i < 256; ++i)
+            {
+                const auto c = grad.getColourAtPosition (i / 255.0);
+                t[(size_t) i].setARGB (255, c.getRed(), c.getGreen(), c.getBlue());
+            }
+
+            return t;
+        }();
+
+        return table.data();
+    }
+}
+
+void SourceTile::drawSpectrogram (juce::Graphics& g, juce::Rectangle<int> r)
+{
+    auto area = r.reduced (4);
+    juce::Rectangle<int> timeLabels, freqLabels;
+
+    if (area.getHeight() > 70)
+        timeLabels = area.removeFromBottom (14);
+
+    if (area.getWidth() > 200)
+        freqLabels = area.removeFromLeft (30);
+
+    if (! timeLabels.isEmpty() && ! freqLabels.isEmpty())
+        timeLabels.removeFromLeft (30);
+
+    const auto plot = area.toFloat();
+    plotArea = plot;
+
+    auto& v = getTimeView();
+    const double sr = snap.sampleRate;
+    const int width = (int) plot.getWidth();
+    double topHz = 20000.0;
+
+    g.setColour (juce::Colour (0xff000004));
+    g.fillRect (plot);
+
+    if (sr > 0.0 && width > 1)
+    {
+        const double total = v.spanSeconds * sr;
+        const double endSample = getEndSample (v);
+        analyzer->getSpectrogramColumns (endSample - total, total / width, width, specColumns, specValid, topHz);
+
+        if (! specImage.isValid() || specImage.getWidth() != width)
+            specImage = juce::Image (juce::Image::RGB, width, SourceAnalyzer::kSpecBands, false);
+
+        // byte (0 = -120 dB .. 255 = 0 dB) -> colour index within the chosen dB window
+        const float lowDb = v.specCeil - v.specRange;
+        const float scale = 255.0f / v.specRange;
+        std::array<juce::uint8, 256> remap {};
+
+        for (int i = 0; i < 256; ++i)
+        {
+            const float db = SourceAnalyzer::kSpecMinDb * (1.0f - (float) i / 255.0f);
+            remap[(size_t) i] = (juce::uint8) juce::jlimit (0, 255, juce::roundToInt ((db - lowDb) * scale));
+        }
+
+        const auto* palette = spectrogramPalette();
+        juce::Image::BitmapData bitmap (specImage, juce::Image::BitmapData::writeOnly);
+
+        for (int x = 0; x < width; ++x)
+        {
+            const bool ok = specValid[(size_t) x] != 0;
+            const auto* col = specColumns.data() + (size_t) x * SourceAnalyzer::kSpecBands;
+
+            for (int b = 0; b < SourceAnalyzer::kSpecBands; ++b)
+            {
+                auto* px = reinterpret_cast<juce::PixelRGB*> (bitmap.getPixelPointer (x, SourceAnalyzer::kSpecBands - 1 - b));
+                *px = ok ? palette[remap[col[b]]] : palette[0];
+            }
+        }
+    }
+
+    {
+        juce::Graphics::ScopedSaveState save (g);
+        g.setImageResamplingQuality (juce::Graphics::mediumResamplingQuality);
+        g.drawImage (specImage, plot, juce::RectanglePlacement::stretchToFit);
+    }
+
+    drawTimeAxis (g, plot, timeLabels.toFloat(), v);
+
+    // frequency grid (log, 20 Hz .. top)
+    const auto yForFreq = [&] (double f) { return plot.getBottom() - plot.getHeight() * (float) (std::log (f / 20.0) / std::log (topHz / 20.0)); };
+    g.setFont (theme::font (9.5f));
+
+    for (double f : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 })
+    {
+        if (f >= topHz)
+            continue;
+
+        const float y = yForFreq (f);
+        g.setColour (juce::Colours::white.withAlpha (0.12f));
+        g.fillRect (plot.getX(), y, plot.getWidth(), 1.0f);
+
+        if (! freqLabels.isEmpty())
+        {
+            g.setColour (theme::textDim);
+            g.drawText (f >= 1000.0 ? juce::String ((int) (f / 1000.0)) + "k" : juce::String ((int) f),
+                        juce::Rectangle<float> ((float) freqLabels.getX(), y - 6.0f, (float) freqLabels.getWidth() - 4.0f, 12.0f),
+                        juce::Justification::centredRight, false);
+        }
+    }
+
+    drawHoldBadge (g, plot, v, juce::String (juce::roundToInt (v.specCeil - v.specRange)) + " .. "
+                               + juce::String (juce::roundToInt (v.specCeil)) + " dB");
+}
+
+void SourceTile::drawPhase (juce::Graphics& g, juce::Rectangle<int> r)
+{
+    auto area = r.reduced (10, 8);
+    const bool pairAvailable = snap.isVirtual || snap.numChannels > 1;
+    const auto nameA = snap.phasePairA.isNotEmpty() ? snap.phasePairA : juce::String ("A");
+    const auto nameB = snap.phasePairB.isNotEmpty() ? snap.phasePairB : juce::String ("B");
+
+    if (! pairAvailable || ! snap.phaseValid)
+    {
+        g.setColour (theme::textDim);
+        g.setFont (theme::font (13.0f));
+        g.drawFittedText (! pairAvailable ? juce::String ("Phase needs a stereo source (L vs R) or a virtual track (its first two members).")
+                                          : "Measuring " + nameB + " against " + nameA + "...  (needs signal on both)",
+                          area, juce::Justification::centred, 3);
+        return;
+    }
+
+    const double sr = snap.sampleRate > 0.0 ? snap.sampleRate : 48000.0;
+    const double delayMs = snap.phaseDelaySamples / sr * 1000.0;
+    const float strength = std::abs (snap.phaseCoefficient);
+    const bool inverted = snap.phaseCoefficient < 0.0f;
+    const bool reliable = strength >= 0.3f;
+
+    // readouts
+    auto top = area.removeFromTop (juce::jmin (70, area.getHeight() / 2));
+    {
+        g.setColour (theme::textDim);
+        g.setFont (theme::font (10.5f));
+        g.drawText (nameB + "  vs  " + nameA, top.removeFromTop (14), juce::Justification::centredLeft, true);
+
+        auto row = top.removeFromTop (juce::jmin (34, top.getHeight()));
+        const float big = juce::jlimit (14.0f, 26.0f, (float) row.getHeight() * 0.75f);
+
+        juce::String delayText;
+
+        if (std::abs (snap.phaseDelaySamples) < 0.25)
+            delayText = "aligned";
+        else
+            delayText = (delayMs > 0 ? "+" : "") + juce::String (delayMs, 2) + " ms";
+
+        g.setColour (reliable ? theme::text : theme::textDim);
+        g.setFont (theme::font (big, true));
+        g.drawText (delayText, row.removeFromLeft (row.getWidth() * 45 / 100), juce::Justification::centredLeft, true);
+
+        g.setFont (theme::font (big * 0.62f, true));
+        g.setColour (! reliable ? theme::textDim : (inverted ? theme::bad : theme::good));
+        g.drawText (inverted ? "INVERTED" : "polarity ok", row.removeFromLeft (row.getWidth() * 60 / 100), juce::Justification::centredLeft, true);
+
+        g.setColour (strength >= 0.7f ? theme::good : (reliable ? theme::warn : theme::textDim));
+        g.drawText ("r " + juce::String (snap.phaseCoefficient, 2), row, juce::Justification::centredRight, true);
+
+        g.setColour (theme::textDim);
+        g.setFont (theme::font (10.5f));
+        juce::String detail;
+        detail << juce::String (snap.phaseDelaySamples, 1) << " samples   "
+               << (std::abs (snap.phaseDelaySamples) < 0.25 ? juce::String() : (delayMs > 0 ? nameB + " arrives later" : nameB + " arrives earlier"))
+               << (reliable ? juce::String() : juce::String ("   (weak correlation: unreliable)"));
+        g.drawText (detail, top, juce::Justification::centredLeft, true);
+    }
+
+    // cross-correlation curve over +- max lag
+    area.removeFromTop (6);
+    auto labels = area.removeFromBottom (14);
+    const auto plot = area.toFloat();
+    const int n = (int) snap.phaseCurve.size();
+
+    g.setColour (theme::background);
+    g.fillRect (plot);
+
+    const double maxLagMs = snap.phaseMaxLag / sr * 1000.0;
+    const auto xForMs = [&] (double ms) { return plot.getCentreX() + (float) (ms / maxLagMs) * plot.getWidth() * 0.5f; };
+    const auto yFor = [&] (float c) { return plot.getCentreY() - c * plot.getHeight() * 0.48f; };
+
+    g.setFont (theme::font (9.5f));
+
+    const double labelStep = plot.getWidth() / (2.0 * maxLagMs / 5.0) >= 46.0 ? 5.0 : 10.0;
+
+    for (double ms = -20.0; ms <= 20.0 + 1.0e-9; ms += labelStep)
+    {
+        if (std::abs (ms) > maxLagMs + 1.0e-9)
+            continue;
+
+        const float x = xForMs (ms);
+        g.setColour (juce::exactlyEqual (ms, 0.0) ? theme::gridStrong : theme::grid.withAlpha (0.6f));
+        g.fillRect (x, plot.getY(), 1.0f, plot.getHeight());
+        g.setColour (theme::textDim);
+        g.drawText ((ms > 0 ? "+" : "") + juce::String (juce::roundToInt (ms)) + " ms",
+                    juce::Rectangle<float> (juce::jlimit (plot.getX(), plot.getRight() - 40.0f, x - 20.0f), (float) labels.getY(), 40.0f, 14.0f),
+                    juce::Justification::centred, false);
+    }
+
+    g.setColour (theme::grid);
+    g.fillRect (plot.getX(), plot.getCentreY(), plot.getWidth(), 1.0f);
+
+    if (n > 1)
+    {
+        juce::Path curve;
+
+        for (int i = 0; i < n; ++i)
+        {
+            const float x = plot.getX() + plot.getWidth() * (float) i / (float) (n - 1);
+            const float y = yFor (snap.phaseCurve[(size_t) i]);
+
+            if (i == 0) curve.startNewSubPath (x, y);
+            else        curve.lineTo (x, y);
+        }
+
+        g.setColour (snap.colour.withAlpha (reliable ? 1.0f : 0.5f));
+        g.strokePath (curve, juce::PathStrokeType (1.5f));
+    }
+
+    // peak marker
+    const float px = xForMs (delayMs);
+    g.setColour ((inverted ? theme::bad : theme::good).withAlpha (reliable ? 0.9f : 0.4f));
+    g.fillRect (px - 0.75f, plot.getY(), 1.5f, plot.getHeight());
+
+    g.setColour (theme::textDim);
+    g.drawText ("cross-correlation  (positive lag: " + nameB + " later)", plot.reduced (6.0f, 4.0f), juce::Justification::topLeft, true);
+}
+
+//==============================================================================
 void SourceTile::drawScope (juce::Graphics& g, juce::Rectangle<int> r)
 {
     auto area = r.reduced (8);
@@ -1170,27 +1853,40 @@ void SourceTile::drawScope (juce::Graphics& g, juce::Rectangle<int> r)
         scopeGain += (wanted - scopeGain) * (wanted < scopeGain ? 0.5f : 0.05f);
 
         const float scale = radius * scopeGain;
-        juce::RectangleList<float> dots;
 
-        for (int i = 0; i < n; ++i)
+        // plot the dots into a small image (one blit instead of ~1000 rectangles)
+        if (! scopeImage.isValid() || scopeImage.getWidth() != size)
+            scopeImage = juce::Image (juce::Image::ARGB, size, size, true);
+        else
+            scopeImage.clear (scopeImage.getBounds());
+
         {
-            const float l = snap.scopeL[(size_t) i], rr = snap.scopeR[(size_t) i];
-            float px = (rr - l) * 0.5f * scale;
-            float py = (l + rr) * 0.5f * scale;
+            juce::Image::BitmapData bitmap (scopeImage, juce::Image::BitmapData::readWrite);
+            const auto colour = snap.colour;
 
-            const float len = std::sqrt (px * px + py * py);
-
-            if (len > radius)
+            for (int i = 0; i < n; ++i)
             {
-                px *= radius / len;
-                py *= radius / len;
-            }
+                const float l = snap.scopeL[(size_t) i], rr = snap.scopeR[(size_t) i];
+                float px = (rr - l) * 0.5f * scale;
+                float py = (l + rr) * 0.5f * scale;
+                const float len = std::sqrt (px * px + py * py);
 
-            dots.addWithoutMerging ({ centre.x + px - 0.75f, centre.y - py - 0.75f, 1.5f, 1.5f });
+                if (len > radius - 1.0f)
+                {
+                    px *= (radius - 1.0f) / len;
+                    py *= (radius - 1.0f) / len;
+                }
+
+                const int ix = juce::jlimit (0, size - 1, (int) (radius + px));
+                const int iy = juce::jlimit (0, size - 1, (int) (radius - py));
+                auto* pixel = reinterpret_cast<juce::PixelARGB*> (bitmap.getPixelPointer (ix, iy));
+                const int a = juce::jmin (255, (int) pixel->getAlpha() + 110);   // dense areas get brighter
+                pixel->setARGB ((juce::uint8) a, colour.getRed(), colour.getGreen(), colour.getBlue());
+                pixel->premultiply();
+            }
         }
 
-        g.setColour (snap.colour.withAlpha (0.55f));
-        g.fillRectList (dots);
+        g.drawImageAt (scopeImage, (int) square.getX(), (int) square.getY());
 
         if (scopeGain > 1.05f && size > 120)
         {
@@ -1216,9 +1912,20 @@ void SourceTile::timeViewChanged()
 
 void SourceTile::mouseDown (const juce::MouseEvent& e)
 {
+    // keep keyboard shortcuts working after clicking into the grid
+    if (auto* editor = getParentComponent())
+        editor->grabKeyboardFocus();
+
     if (e.mods.isPopupMenu())
     {
         showContextMenu();
+        return;
+    }
+
+    if (e.mods.isLeftButtonDown() && e.y < kHeaderHeight)
+    {
+        headerDrag = true;   // may become a reorder drag
+        headerDragActive = false;
         return;
     }
 
@@ -1232,6 +1939,23 @@ void SourceTile::mouseDown (const juce::MouseEvent& e)
 
 void SourceTile::mouseDrag (const juce::MouseEvent& e)
 {
+    if (headerDrag)
+    {
+        const auto pos = e.getEventRelativeTo (getParentComponent()).getPosition();
+
+        if (! headerDragActive && e.getDistanceFromDragStart() > 6 && onHeaderDrag != nullptr)
+        {
+            headerDragActive = true;
+            setMouseCursor (juce::MouseCursor::DraggingHandCursor);
+            onHeaderDrag (*this, pos, 0);
+        }
+
+        if (headerDragActive && onHeaderDrag != nullptr)
+            onHeaderDrag (*this, pos, 1);
+
+        return;
+    }
+
     if (! dragging || plotArea.isEmpty())
         return;
 
@@ -1246,11 +1970,18 @@ void SourceTile::mouseDrag (const juce::MouseEvent& e)
     if (getEffectiveView() == ViewMode::loudness && std::abs (delta.y) > 0.0f)
         v.panLoudness (delta.y / plotArea.getHeight() * v.loudRange);
 
+    if (getEffectiveView() == ViewMode::spectrogram && std::abs (delta.y) > 0.0f)
+        v.panSpectrogram (delta.y / plotArea.getHeight() * v.specRange);
+
     timeViewChanged();
 }
 
-void SourceTile::mouseUp (const juce::MouseEvent&)
+void SourceTile::mouseUp (const juce::MouseEvent& e)
 {
+    if (headerDrag && headerDragActive && onHeaderDrag != nullptr)
+        onHeaderDrag (*this, e.getEventRelativeTo (getParentComponent()).getPosition(), 2);
+
+    headerDrag = headerDragActive = false;
     dragging = false;
     setMouseCursor (juce::MouseCursor::NormalCursor);
 }
@@ -1278,6 +2009,8 @@ void SourceTile::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWhe
 
         if (getEffectiveView() == ViewMode::waveform)
             v.zoomWave (factor);
+        else if (getEffectiveView() == ViewMode::spectrogram)
+            v.zoomSpectrogram (1.0 / factor);
         else
             v.zoomLoudness (1.0 / factor, (e.position.y - plotArea.getY()) / plotArea.getHeight());
     }
@@ -1317,8 +2050,11 @@ void SourceTile::showContextMenu()
     menu.addSectionHeader (displayName);
     menu.addItem (1, "Follow global view (" + viewModeName (settings.viewMode) + ")", true, ! hasOverride);
 
-    for (int m = 0; m < (int) ViewMode::numModes; ++m)
-        menu.addItem (10 + m, viewModeName ((ViewMode) m), id.isNotEmpty(), hasOverride && it->second == m);
+    for (const auto mode : viewDisplayOrder)
+    {
+        const int m = (int) mode;
+        menu.addItem (10 + m, viewModeName (mode), id.isNotEmpty(), hasOverride && it->second == m);
+    }
 
     menu.addSeparator();
 
@@ -1330,10 +2066,52 @@ void SourceTile::showContextMenu()
         menu.addSeparator();
     }
 
-    if (getEffectiveView() == ViewMode::spectrum && snap.averageEnabled)
-        menu.addItem (102, "Reset average spectrum");
+    if (getEffectiveView() == ViewMode::spectrum)
+    {
+        if (snap.averageEnabled)
+            menu.addItem (102, "Reset average spectrum");
+
+        menu.addItem (500, "Capture average as reference...", snap.averageEnabled && ! snap.spectrumAvgDb.empty());
+
+        juce::PopupMenu refs;
+        refs.addItem (510, "None", true, settings.activeReference.isEmpty());
+
+        for (int i = 0; i < (int) settings.spectrumReferences.size(); ++i)
+            refs.addItem (520 + i, settings.spectrumReferences[(size_t) i].name, true,
+                          settings.spectrumReferences[(size_t) i].id == settings.activeReference);
+
+        refs.addSeparator();
+        refs.addItem (511, "Show difference to reference", settings.activeReference.isNotEmpty(), settings.spectrumDifference);
+        refs.addItem (512, "Delete selected reference", settings.activeReference.isNotEmpty());
+        menu.addSubMenu ("Reference", refs);
+
+        juce::PopupMenu overlays;
+        const auto& mine = settings.spectrumOverlays[snap.instanceId];
+
+        if (listSources != nullptr)
+        {
+            overlaySources = listSources();
+
+            for (int i = 0; i < (int) overlaySources.size(); ++i)
+                if (overlaySources[(size_t) i].first != snap.instanceId)
+                    overlays.addItem (600 + i, overlaySources[(size_t) i].second, true, mine.count (overlaySources[(size_t) i].first) > 0);
+        }
+
+        overlays.addSeparator();
+        overlays.addItem (599, "Clear overlays", ! mine.empty());
+        menu.addSubMenu ("Overlay sources", overlays);
+        menu.addSeparator();
+    }
 
     menu.addItem (100, "Reset loudness, true-peak, clips and average");
+
+    if (! snap.isVirtual && monitor.isInReaper() && snap.trackGuid.isNotEmpty())
+    {
+        menu.addSeparator();
+        menu.addItem (400, "Select track in REAPER");
+        menu.addItem (401, "Open this relay's FX window", snap.fxIndex >= 0);
+        menu.addItem (402, "Open track FX chain");
+    }
 
     if (snap.isVirtual)
     {
@@ -1364,6 +2142,31 @@ void SourceTile::showContextMenu()
             safe->analyzer->requestReset();
         else if (result == 102)
             safe->analyzer->requestAverageReset();
+        else if (result == 500)
+            safe->captureReference();
+        else if (result == 510)
+            s.activeReference = {};
+        else if (result == 511)
+            s.spectrumDifference = ! s.spectrumDifference;
+        else if (result == 512)
+        {
+            s.spectrumReferences.erase (std::remove_if (s.spectrumReferences.begin(), s.spectrumReferences.end(),
+                                                        [&] (const SpectrumReference& r) { return r.id == s.activeReference; }),
+                                        s.spectrumReferences.end());
+            s.activeReference = {};
+        }
+        else if (result >= 520 && result < 520 + (int) s.spectrumReferences.size())
+            s.activeReference = s.spectrumReferences[(size_t) (result - 520)].id;
+        else if (result == 599)
+            s.spectrumOverlays.erase (id);
+        else if (result >= 600 && result < 600 + (int) safe->overlaySources.size())
+        {
+            auto& set = s.spectrumOverlays[id];
+            const auto& other = safe->overlaySources[(size_t) (result - 600)].first;
+
+            if (set.count (other) > 0) set.erase (other);
+            else                       set.insert (other);
+        }
         else if (result == 101 && safe->onToggleFocus != nullptr)
             safe->onToggleFocus (*safe);
         else if (result == 200)
@@ -1378,6 +2181,12 @@ void SourceTile::showContextMenu()
             safe->onDeleteVirtual (id);
         else if (result == 302 && safe->onNewVirtual != nullptr)
             safe->onNewVirtual (id);
+        else if (result == 400)
+            safe->monitor.selectTrack (safe->snap.trackGuid);
+        else if (result == 401)
+            safe->monitor.showRelayFx (safe->snap.trackGuid, safe->snap.fxIndex);
+        else if (result == 402)
+            safe->monitor.showTrackFxChain (safe->snap.trackGuid);
 
         if (result >= 300)
             return;   // the tile may be gone

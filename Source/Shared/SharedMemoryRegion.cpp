@@ -1,62 +1,18 @@
 #include "SharedMemoryRegion.h"
 
-#if defined (_WIN32)
- #ifndef NOMINMAX
-  #define NOMINMAX
- #endif
- #ifndef WIN32_LEAN_AND_MEAN
-  #define WIN32_LEAN_AND_MEAN
- #endif
- #include <windows.h>
-#else
- #include <cerrno>
- #include <cstring>
- #include <fcntl.h>
- #include <sys/mman.h>
- #include <sys/stat.h>
- #include <unistd.h>
-#endif
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace am
 {
-#if defined (_WIN32)
-
-SharedMemoryRegion::SharedMemoryRegion (const char* name, size_t sizeInBytes)
+unsigned long processIdOfThisProcess() noexcept
 {
-    const auto size64 = (unsigned long long) sizeInBytes;
-
-    mappingHandle = CreateFileMappingA (INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-                                        (DWORD) (size64 >> 32), (DWORD) (size64 & 0xffffffffull), name);
-
-    if (mappingHandle == nullptr)
-    {
-        error = "CreateFileMapping failed (" + std::to_string (GetLastError()) + ")";
-        return;
-    }
-
-    data = MapViewOfFile (mappingHandle, FILE_MAP_ALL_ACCESS, 0, 0, sizeInBytes);
-
-    if (data == nullptr)
-    {
-        error = "MapViewOfFile failed (" + std::to_string (GetLastError()) + ")";
-        CloseHandle (mappingHandle);
-        mappingHandle = nullptr;
-        return;
-    }
-
-    size = sizeInBytes;
+    return (unsigned long) getpid();
 }
-
-SharedMemoryRegion::~SharedMemoryRegion()
-{
-    if (data != nullptr)
-        UnmapViewOfFile (data);
-
-    if (mappingHandle != nullptr)
-        CloseHandle (mappingHandle);
-}
-
-#else
 
 SharedMemoryRegion::SharedMemoryRegion (const char* name, size_t sizeInBytes)
 {
@@ -113,5 +69,4 @@ SharedMemoryRegion::~SharedMemoryRegion()
         munmap (data, size);
 }
 
-#endif
 }

@@ -27,6 +27,10 @@ namespace am
         void setDisplayName (const juce::String& name)   { displayName = name; }
         const juce::String& getDisplayName() const       { return displayName; }
         void setFocused (bool f)                         { focused = f; }
+
+        /** REAPER playback sync: the project position being heard (seconds), if any. */
+        void setPlaybackPosition (bool active, double seconds) noexcept { playbackActive = active; playbackSeconds = seconds; }
+        bool isSyncedToPlayback() const noexcept         { return synced; }
         ViewMode getEffectiveView() const;
 
         /** The view this tile currently follows (shared when linked). */
@@ -36,8 +40,15 @@ namespace am
         std::function<void (SourceTile&)> onToggleFocus;
         std::function<void()> onTimeViewChanged;
         std::function<void()> onToggleLink;
+
+        /** Header drag to reorder: phase 0 = start, 1 = move, 2 = drop. Position in parent coordinates. */
+        std::function<void (SourceTile&, juce::Point<int>, int phase)> onHeaderDrag;
         std::function<void (const juce::String& virtualId)> onEditVirtual, onDeleteVirtual;
         std::function<void (const juce::String& withSourceId)> onNewVirtual;
+
+        /** Editor services: look up another source's analyser / list all sources (id, name). */
+        std::function<std::shared_ptr<SourceAnalyzer> (const juce::String& id)> findAnalyzer;
+        std::function<std::vector<std::pair<juce::String, juce::String>>()> listSources;
 
         void paint (juce::Graphics&) override;
         void mouseDown (const juce::MouseEvent&) override;
@@ -56,11 +67,22 @@ namespace am
         double getEndSample (const TimeView&);
 
         void drawHeader   (juce::Graphics&, juce::Rectangle<int>);
+        void drawHeaderContent (juce::Graphics&, juce::Rectangle<int>);
+
+        /** Static parts (text, grids) are drawn once into an image at the display's pixel
+            density and blitted until `key` changes: text layout is the main UI cost. */
+        struct CachedLayer { juce::Image image; juce::String key; float scale = 0.0f; };
+        static void drawCached (juce::Graphics&, CachedLayer&, juce::Rectangle<int> area, const juce::String& key,
+                                const std::function<void (juce::Graphics&)>& draw);
+        CachedLayer headerLayer, meterScaleLayer;
         void drawMeters   (juce::Graphics&, juce::Rectangle<int>);
         void drawWaveform (juce::Graphics&, juce::Rectangle<int>);
         void drawSpectrum (juce::Graphics&, juce::Rectangle<int>);
+        void captureReference();
         void drawLoudness (juce::Graphics&, juce::Rectangle<int>);
         void drawScope    (juce::Graphics&, juce::Rectangle<int>);
+        void drawSpectrogram (juce::Graphics&, juce::Rectangle<int>);
+        void drawPhase    (juce::Graphics&, juce::Rectangle<int>);
 
         void drawCorrelationBar (juce::Graphics&, juce::Rectangle<int>);
         void drawTimeAxis (juce::Graphics&, juce::Rectangle<float> plot, juce::Rectangle<float> labels, const TimeView&);
@@ -75,6 +97,10 @@ namespace am
 
         TimeView localView;
 
+        bool playbackActive = false, synced = false;
+        double playbackSeconds = 0.0;
+        juce::int64 liveEnd = 0;   // right edge of a live view: newest sample, or the audible one
+
         // per-hold anchor on this source's timeline, so a held view never jitters
         juce::uint32 anchorHoldId = 0;
         double anchorSample = 0.0, anchorHoldEndMs = 0.0;
@@ -82,12 +108,24 @@ namespace am
         // plot area of the last paint (for mouse mapping)
         juce::Rectangle<float> plotArea;
         juce::Point<float> lastDrag;
-        bool dragging = false;
+        bool dragging = false, headerDrag = false, headerDragActive = false;
 
         std::vector<WaveColumn> columns;
         std::vector<float> rawL, rawR;
         std::vector<LoudnessPoint> loudPoints;
         std::vector<double> spectrumPrefix;
+        std::vector<float> curveLive, curveAvg, curveRef, curveOverlay;
+        SourceSnapshot overlaySnap;
+        std::vector<std::pair<juce::String, juce::String>> overlaySources;   // menu snapshot
+        std::vector<juce::uint8> specColumns, specValid;
+        juce::Image specImage, scopeImage;
+        std::vector<float> envelopeTop, envelopeBottom;
+        int idleFrames = 0;
+
+        // cached average / reference curves (they change ~10x/s, the plot repaints 30x/s)
+        juce::uint32 avgCacheVersion = 0;
+        juce::String refCacheId;
+        int curveCacheKey = 0;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SourceTile)
     };

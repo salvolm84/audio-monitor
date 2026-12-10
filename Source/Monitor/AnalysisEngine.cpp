@@ -43,8 +43,12 @@ void AnalysisEngine::run()
             listChanged = true;
         }
 
+        renderingThisTick = false;
+
         for (int i = 0; i < bus::kMaxSlots; ++i)
             processSlot (i, now, averageConfig, listChanged);
+
+        anyRendering.store (renderingThisTick, std::memory_order_relaxed);
 
         processVirtuals (now, averageConfig);
 
@@ -79,8 +83,23 @@ void AnalysisEngine::run()
             published = std::move (list);
         }
 
-        wait (10);
+        // during an offline render the relays wait for us: go as fast as we can
+        wait (renderingThisTick ? 1 : 10);
     }
+}
+
+bool AnalysisEngine::belongsToOurProject (const SlotMeta& meta) const noexcept
+{
+    if (showAll.load (std::memory_order_relaxed))
+        return true;
+
+    const auto project = ownProject.load (std::memory_order_relaxed);
+
+    // both sides know their project: same process and same project only
+    if (project != 0 && meta.projectKey != 0)
+        return meta.processId == currentProcessId() && meta.projectKey == project;
+
+    return true;   // can't tell (other host, bridged relay): show it
 }
 
 void AnalysisEngine::processSlot (int index, juce::int64 now, const SpectrumAverageConfig& averageConfig, bool& listChanged)
@@ -93,35 +112,35 @@ void AnalysisEngine::processSlot (int index, juce::int64 now, const SpectrumAver
     const auto heartbeat = h.heartbeatMs.load (std::memory_order_relaxed);
     const bool present = bus::ownershipState (word) == bus::slotActive
                       && now - heartbeat < bus::kReclaimTimeoutMs;
+    const auto gen = bus::ownershipGeneration (word);
 
-    if (! present)
+    const auto dropAnalyzer = [&]
     {
         if (state.analyzer != nullptr)
         {
             state.analyzer.reset();
             listChanged = true;
         }
+    };
 
+    if (! present)
+    {
+        dropAnalyzer();
         state.instanceId = {};
         state.label = {};
-        state.alive = state.receiving = false;
+        state.alive = state.receiving = state.rendering = false;
+        state.haveMeta = false;
+        state.metaGeneration = 0;
         return;
     }
 
-    const auto gen = bus::ownershipGeneration (word);
-
-    if (state.analyzer == nullptr || state.cursor.generation != gen)
+    // metadata first: it tells whether this relay belongs to our project
+    if (state.metaGeneration != gen)
     {
-        state.analyzer = std::make_shared<SourceAnalyzer> (index, gen);
-        state.cursor.generation = gen;
-        state.cursor.readPos = h.writePos.load (std::memory_order_acquire);
+        state.metaGeneration = gen;
         state.metaSeq = 0xffffffffu;
-        state.silenceFilledUntilMs = 0.0;
-        state.instanceId = {};
-        listChanged = true;
+        state.haveMeta = false;
     }
-
-    auto& analyzer = *state.analyzer;
 
     const auto seq = h.metaSeq.load (std::memory_order_acquire);
 
@@ -131,15 +150,45 @@ void AnalysisEngine::processSlot (int index, juce::int64 now, const SpectrumAver
 
         if (readSlotMeta (h, meta))
         {
-            analyzer.setMeta (meta);
+            state.meta = meta;
             state.metaSeq = seq;
+            state.haveMeta = true;
+            state.metaChanged = true;
             state.instanceId = meta.instanceId;
             state.label = meta.label;
         }
     }
 
+    if (! state.haveMeta || ! belongsToOurProject (state.meta))
+    {
+        dropAnalyzer();
+        state.alive = state.receiving = state.rendering = false;
+        return;
+    }
+
+    if (state.analyzer == nullptr || state.cursor.generation != gen)
+    {
+        state.analyzer = std::make_shared<SourceAnalyzer> (index, gen);
+        state.cursor.generation = gen;
+        state.cursor.readPos = h.writePos.load (std::memory_order_acquire);
+        state.silenceFilledUntilMs = 0.0;
+        state.metaChanged = true;
+        listChanged = true;
+    }
+
+    auto& analyzer = *state.analyzer;
+
+    if (state.metaChanged)
+    {
+        analyzer.setMeta (state.meta);
+        state.metaChanged = false;
+    }
+
     const int numChannels = (int) juce::jlimit<juce::uint32> (1, bus::kMaxChannels, h.numChannels.load (std::memory_order_relaxed));
     analyzer.setFormat ((double) h.sampleRate.load (std::memory_order_relaxed), numChannels);
+
+    state.rendering = (h.statusFlags.load (std::memory_order_relaxed) & bus::statusNonRealtime) != 0;
+    analyzer.setRendering (state.rendering);
 
     float* dest[2] = { scratch[0].data(), scratch[1].data() };
     int framesRead = 0;
@@ -152,15 +201,19 @@ void AnalysisEngine::processSlot (int index, juce::int64 now, const SpectrumAver
         if (n <= 0)
             break;
 
-        analyzer.process (dest, numChannels, n);
+        getTimelineSegments (slot, state.cursor.readPos - (juce::uint64) n, n, segments);
+        analyzer.process (dest, numChannels, n, &segments);
         framesRead += n;
 
         if (feedsVirtual)
-        {
-            getTimelineSegments (slot, state.cursor.readPos - (juce::uint64) n, n, segments);
             feedVirtuals (index, dest, numChannels, n, segments, analyzer.getSampleRate());
-        }
     }
+
+    // lets a relay in offline render wait for us instead of overwriting unread audio
+    updateReaderLease (h, leaseId, state.cursor.readPos, now);
+
+    if (state.rendering && framesRead > 0)
+        renderingThisTick = true;
 
     const auto lastAudio = h.lastAudioMs.load (std::memory_order_relaxed);
     const bool receiving = now - lastAudio < kReceivingTimeoutMs;
@@ -253,7 +306,7 @@ void AnalysisEngine::applyVirtualDefinitions()
         }
 
         tracker->def = def;
-        tracker->analyzer->setMeta ({ def.name, def.id, def.colourArgb });
+        tracker->analyzer->setMeta (SlotMeta::make (def.name, def.id, def.colourArgb));
         tracker->lastDescriptionMs = 0;
         next.push_back (std::move (tracker));
     }
@@ -312,7 +365,7 @@ void AnalysisEngine::processVirtuals (juce::int64 now, const SpectrumAverageConf
     {
         auto& analyzer = *v->analyzer;
         const auto& members = v->def.members;
-        bool alive = false, receiving = false;
+        bool alive = false, receiving = false, rendering = false;
 
         v->present.assign (members.size(), false);
 
@@ -325,6 +378,7 @@ void AnalysisEngine::processVirtuals (juce::int64 now, const SpectrumAverageConf
                     v->present[m] = true;
                     alive = alive || s.alive;
                     receiving = receiving || s.receiving;
+                    rendering = rendering || s.rendering;
                     break;
                 }
             }
@@ -343,8 +397,20 @@ void AnalysisEngine::processVirtuals (juce::int64 now, const SpectrumAverageConf
 
                 for (int offset = 0; offset < n; offset += kChunkFrames)
                 {
+                    const int len = juce::jmin (kChunkFrames, n - offset);
                     const float* chans[2] = { v->outL.data() + offset, v->outR.data() + offset };
-                    analyzer.process (chans, 2, juce::jmin (kChunkFrames, n - offset));
+                    segments.assign (1, { 0, len, v->mixer.lastOutputHasTimeline(), v->mixer.lastOutputTimeline() + offset });
+                    analyzer.process (chans, 2, len, &segments);
+                }
+
+                // phase / delay between the first two members (both must have data here)
+                if (v->mixer.getNumMembers() >= 2)
+                {
+                    const auto& a = v->mixer.lastMemberMono (0);
+                    const auto& b = v->mixer.lastMemberMono (1);
+
+                    if ((int) a.size() == n && (int) b.size() == n)
+                        analyzer.pushPhasePair (a.data(), b.data(), n);
                 }
             }
         }
@@ -370,9 +436,21 @@ void AnalysisEngine::processVirtuals (juce::int64 now, const SpectrumAverageConf
             }
 
             analyzer.setVirtualInfo (parts.joinIntoString (" + "));
+
+            const auto memberName = [&] (size_t m)
+            {
+                for (const auto& s : slots)
+                    if (s.analyzer != nullptr && s.instanceId == members[m].instanceId)
+                        return s.label;
+
+                return juce::String ("(missing)");
+            };
+
+            analyzer.setPhasePair (memberName (0), members.size() > 1 ? memberName (1) : juce::String(), true);
         }
 
         analyzer.setLiveness (alive, receiving);
+        analyzer.setRendering (rendering);
         analyzer.update (now, averageConfig);
     }
 }

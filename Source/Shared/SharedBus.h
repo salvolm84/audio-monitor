@@ -32,12 +32,29 @@ namespace am
         juce::String instanceId;
         juce::uint32 colourArgb = 0;
 
+        juce::String location;        // "Track 3 · FX 2"
+        juce::String trackGuid;       // REAPER track GUID
+        int fxIndex = -1;             // REAPER FX index (+0x1000000 for input FX)
+        juce::uint32 processId = 0;
+        juce::uint64 projectKey = 0;  // host project pointer (0 unknown)
+
         bool operator== (const SlotMeta& o) const
         {
-            return label == o.label && instanceId == o.instanceId && colourArgb == o.colourArgb;
+            return label == o.label && instanceId == o.instanceId && colourArgb == o.colourArgb
+                && location == o.location && trackGuid == o.trackGuid && fxIndex == o.fxIndex
+                && processId == o.processId && projectKey == o.projectKey;
         }
 
         bool operator!= (const SlotMeta& o) const   { return ! operator== (o); }
+
+        static SlotMeta make (const juce::String& label, const juce::String& id, juce::uint32 colour = 0)
+        {
+            SlotMeta m;
+            m.label = label;
+            m.instanceId = id;
+            m.colourArgb = colour;
+            return m;
+        }
     };
 
     void writeSlotMeta (bus::SlotHeader&, const SlotMeta&) noexcept;
@@ -68,6 +85,10 @@ namespace am
         // any non-realtime thread --------------------------------------------------
         void setFormat (double sampleRate, int numChannels) noexcept;
 
+        /** Offline render: write() then waits for the monitor that holds the reader lease
+            instead of overwriting audio it hasn't analysed yet. Any thread. */
+        void setNonRealtime (bool) noexcept;
+
         // audio thread -------------------------------------------------------------
         /** timelineSamples / flags (bus::BlockFlags) describe where this block sits on the
             host timeline; pass flags = 0 when unknown. */
@@ -80,7 +101,15 @@ namespace am
         std::atomic<uint32_t> generation { 0 };
         std::atomic<uint32_t> sampleRate { 0 };
         std::atomic<uint32_t> numChannels { 2 };
+        std::atomic<bool> nonRealtime { false };
     };
+
+    /** This process's id (for project scoping). */
+    juce::uint32 currentProcessId() noexcept;
+
+    /** Monitor side: holds (or takes over) the render-throttle lease of a slot and
+        publishes how far it has read. */
+    void updateReaderLease (bus::SlotHeader&, uint32_t leaseId, uint64_t readPos, int64_t nowMs) noexcept;
 
     //==============================================================================
     /** Reader cursor into one slot (monitor side). */

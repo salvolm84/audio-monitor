@@ -140,6 +140,16 @@ void SourceAnalyzer::setFormat (double newSampleRate, int newNumChannels)
 
     rmsCoeff = 1.0 - std::exp (-1.0 / (0.3 * sampleRate));   // 300 ms RMS integration
 
+    // VU: ~300 ms to 99 % (one-pole on the rectified signal)
+    vuCoeff = 1.0 - std::exp (-1.0 / (0.065 * sampleRate));
+    // Quasi-peak PPM on the full-wave rectified signal. Attack time constants are solved so the
+    // IEC 60268-10 tone bursts read correctly: Type II (EBU/BBC) 10 ms burst -> -4 dB, fall
+    // 24 dB in 2.8 s; Type I (DIN) 5 ms burst -> -2 dB, fall 20 dB in 1.5 s.
+    ppm2Attack = 1.0 - std::exp (-1.0 / (0.005180 * sampleRate));
+    ppm1Attack = 1.0 - std::exp (-1.0 / (0.001363 * sampleRate));
+    ppm2Release = std::pow (10.0, -(24.0 / 2.8) / 20.0 / sampleRate);
+    ppm1Release = std::pow (10.0, -(20.0 / 1.5) / 20.0 / sampleRate);
+
     if (rateChanged)
     {
         fftOrder = sampleRate > 50000.0 ? 13 : 12;
@@ -178,10 +188,33 @@ void SourceAnalyzer::setFormat (double newSampleRate, int newNumChannels)
         }
 
         avgWindowGain = (float) (2.0 / avgSum);
+        phase.prepare (sampleRate);
         samplesSinceAvgFrame = 0;
+
+        // spectrogram bands: log-spaced, mapped onto live-FFT bins
+        const double binHz = sampleRate / n;
+        const double lowHz = 20.0, highHz = juce::jmin (20000.0, sampleRate * 0.5);
 
         const juce::SpinLock::ScopedLockType sl (lock);
         spectrumDb.assign ((size_t) n / 2 + 1, kSpectrumFloorDb);
+
+        specTopHz = highHz;
+        specBandLo.resize (kSpecBands);
+        specBandHi.resize (kSpecBands);
+
+        for (int b = 0; b < kSpecBands; ++b)
+        {
+            const double f0 = lowHz * std::pow (highHz / lowHz, (double) b / kSpecBands);
+            const double f1 = lowHz * std::pow (highHz / lowHz, (double) (b + 1) / kSpecBands);
+            const int lo = (int) std::ceil (f0 / binHz), hi = (int) std::floor (f1 / binHz);
+            const int centre = juce::roundToInt (std::sqrt (f0 * f1) / binHz);
+            specBandLo[(size_t) b] = juce::jlimit (0, n / 2, lo <= hi ? lo : centre);
+            specBandHi[(size_t) b] = juce::jlimit (0, n / 2, lo <= hi ? hi : centre);
+        }
+
+        specData.assign ((size_t) kSpecFrames * kSpecBands, 0);
+        specFrameSample.assign (kSpecFrames, 0);
+        specTotal = 0;
     }
 
     // the timeline restarts so loudness blocks and waveform samples stay aligned
@@ -201,6 +234,26 @@ void SourceAnalyzer::setVirtualInfo (const juce::String& description)
     virtualDescription = description;
 }
 
+void SourceAnalyzer::setPhasePair (const juce::String& nameA, const juce::String& nameB, bool external)
+{
+    externalPhasePair = external;
+    const juce::SpinLock::ScopedLockType sl (lock);
+    phasePairA = nameA;
+    phasePairB = nameB;
+}
+
+void SourceAnalyzer::pushPhasePair (const float* a, const float* b, int numSamples) noexcept
+{
+    if (phaseWanted())
+        phase.push (a, b, numSamples);
+}
+
+void SourceAnalyzer::setRendering (bool isRendering) noexcept
+{
+    const juce::SpinLock::ScopedLockType sl (lock);
+    rendering = isRendering;
+}
+
 void SourceAnalyzer::setLiveness (bool isAlive, bool isReceiving) noexcept
 {
     const juce::SpinLock::ScopedLockType sl (lock);
@@ -209,7 +262,8 @@ void SourceAnalyzer::setLiveness (bool isAlive, bool isReceiving) noexcept
 }
 
 //==============================================================================
-void SourceAnalyzer::process (const float* const* channels, int numInputChannels, int numSamples) noexcept
+void SourceAnalyzer::process (const float* const* channels, int numInputChannels, int numSamples,
+                              const std::vector<TimelineSegment>* segments) noexcept
 {
     if (sampleRate <= 0.0 || numSamples <= 0 || numInputChannels <= 0)
         return;
@@ -226,6 +280,9 @@ void SourceAnalyzer::process (const float* const* channels, int numInputChannels
     integratedSamples += numSamples;
     samplesSinceFft += numSamples;
 
+    if (! externalPhasePair && phaseWanted())
+        phase.push (left, right, numSamples);
+
     const double a = rmsCoeff;
 
     for (int i = 0; i < numSamples; ++i)
@@ -236,6 +293,15 @@ void SourceAnalyzer::process (const float* const* channels, int numInputChannels
         corrLR += a * (l * r - corrLR);
         corrLL += a * (l * l - corrLL);
         corrRR += a * (r * r - corrRR);
+
+        const double rect[2] = { std::abs (l), std::abs (r) };
+
+        for (int c = 0; c < 2; ++c)
+        {
+            vuEnv[c] += vuCoeff * (rect[c] - vuEnv[c]);
+            ppm2Env[c] = rect[c] > ppm2Env[c] ? ppm2Env[c] + ppm2Attack * (rect[c] - ppm2Env[c]) : ppm2Env[c] * ppm2Release;
+            ppm1Env[c] = rect[c] > ppm1Env[c] ? ppm1Env[c] + ppm1Attack * (rect[c] - ppm1Env[c]) : ppm1Env[c] * ppm1Release;
+        }
     }
 
     blockPeak[0] = juce::jmax (blockPeak[0], juce::FloatVectorOperations::findMaximum (left, numSamples),
@@ -264,6 +330,32 @@ void SourceAnalyzer::process (const float* const* channels, int numInputChannels
 
             level1.push (l, r);
             level2.push (l, r);
+        }
+
+        if (segments != nullptr)
+        {
+            for (const auto& seg : *segments)
+            {
+                if (! seg.hasTimeline || seg.length <= 0)
+                    continue;
+
+                const auto sample = totalSamples + seg.offset;
+
+                if (anchorCount > 0)
+                {
+                    auto& last = anchors[(size_t) ((anchorWrite - 1 + kAnchors) % kAnchors)];
+
+                    if (last.sample + last.length == sample && last.timeline + last.length == seg.timeline)
+                    {
+                        last.length += seg.length;   // contiguous: extend
+                        continue;
+                    }
+                }
+
+                anchors[(size_t) anchorWrite] = { sample, seg.timeline, seg.length };
+                anchorWrite = (anchorWrite + 1) % kAnchors;
+                anchorCount = juce::jmin (anchorCount + 1, kAnchors);
+            }
         }
 
         totalSamples += numSamples;
@@ -372,11 +464,28 @@ void SourceAnalyzer::update (juce::int64 nowMs, const SpectrumAverageConfig& con
         }
 
         correlation = corr;
+
+        for (int c = 0; c < 2; ++c)
+        {
+            constexpr double sineAverageToRms = 1.1107207345;   // pi / (2 sqrt 2): VU reads sine RMS
+            vuDb[c] = toDb ((float) (vuEnv[c] * sineAverageToRms));
+            // steady-tone calibration (the detector settles slightly below the crest)
+            ppm2Db[c] = toDb ((float) (ppm2Env[c] * 1.0370));
+            ppm1Db[c] = toDb ((float) (ppm1Env[c] * 1.0203));
+        }
+
         truePeakDb = juce::jmax (tp, truePeakDb - 24.0f * dt);
         truePeakMaxDb = juce::jmax (truePeakMaxDb, tp);
 
         momentary = loudness.getMomentary();
         shortTerm = loudness.getShortTerm();
+
+        levelFrames[(size_t) levelWrite] = { totalSamples, { peakDb[0], peakDb[1] }, { rmsDb[0], rmsDb[1] },
+                                             momentary, shortTerm, truePeakDb, correlation,
+                                             { vuDb[0], vuDb[1] }, { ppm2Db[0], ppm2Db[1] }, { ppm1Db[0], ppm1Db[1] } };
+        levelWrite = (levelWrite + 1) % kLevelFrames;
+        levelCount = juce::jmin (levelCount + 1, kLevelFrames);
+
         maxMomentary = loudness.getMaxMomentary();
         maxShortTerm = loudness.getMaxShortTerm();
         integrated = newIntegrated;
@@ -408,6 +517,24 @@ void SourceAnalyzer::update (juce::int64 nowMs, const SpectrumAverageConfig& con
         computeSpectrum (fftDt);
     }
 
+    // phase / delay analysis, only while someone looks at it
+    if (const bool wanted = phaseWanted(); wanted && nowMs - lastPhaseMs >= 250)
+    {
+        if (! phaseWasWanted)
+            phase.reset();   // start from fresh audio
+
+        lastPhaseMs = nowMs;
+        phase.compute();
+
+        const juce::SpinLock::ScopedLockType sl (lock);
+        phaseResult = phase.getResult();
+        phaseWasWanted = true;
+    }
+    else if (! wanted)
+    {
+        phaseWasWanted = false;
+    }
+
     // publish the average ~10 times a second (or right away when its state changes)
     const bool stateChanged = averager.isEnabled() != averageEnabled || config.frozen != averageFrozen;
 
@@ -426,6 +553,8 @@ void SourceAnalyzer::update (juce::int64 nowMs, const SpectrumAverageConfig& con
 
         if (hasAverage)
             spectrumAvgDb = averageWork;
+
+        ++averageVersion;
     }
 }
 
@@ -445,7 +574,8 @@ void SourceAnalyzer::computeSpectrum (float dt)
         {
             const juce::SpinLock::ScopedLockType sl (lock);
             constexpr int recentMask = kRecentSize - 1;
-            int idx = (recentPos - n + kRecentSize) & recentMask;
+            const int delay = juce::jmin (displayDelay.load (std::memory_order_relaxed), kRecentSize - n);
+            int idx = (recentPos - delay - n + 2 * kRecentSize) & recentMask;
 
             for (int i = 0; i < n; ++i)
             {
@@ -476,6 +606,30 @@ void SourceAnalyzer::computeSpectrum (float dt)
             const float ml = fftBuffer[(size_t) k], mr = stereo ? fftBufferR[(size_t) k] : ml;
             const float power = 0.5f * (ml * ml + mr * mr) * g2;
             spectrumWork[(size_t) k] = power > floorPower ? 10.0f * std::log10 (power) : kSpectrumFloorDb;
+        }
+
+        // spectrogram frame, stamped with the sample at the end of the analysed window
+        const juce::SpinLock::ScopedLockType sl (lock);
+        const auto frameSample = totalSamples - juce::jmin (displayDelay.load (std::memory_order_relaxed), kRecentSize - n);
+        const bool monotonic = specTotal == 0 || frameSample > specFrameSample[(size_t) ((specTotal - 1) % kSpecFrames)];
+
+        if (monotonic && ! specBandLo.empty())
+        {
+            const auto frame = (size_t) (specTotal % kSpecFrames);
+            auto* row = specData.data() + frame * kSpecBands;
+
+            for (int b = 0; b < kSpecBands; ++b)
+            {
+                float db = kSpectrumFloorDb;
+
+                for (int k = specBandLo[(size_t) b]; k <= specBandHi[(size_t) b]; ++k)
+                    db = juce::jmax (db, spectrumWork[(size_t) k]);
+
+                row[b] = (juce::uint8) juce::jlimit (0, 255, juce::roundToInt ((db - kSpecMinDb) / -kSpecMinDb * 255.0f));
+            }
+
+            specFrameSample[frame] = frameSample;
+            ++specTotal;
         }
     }
     else
@@ -549,7 +703,25 @@ void SourceAnalyzer::computeAverageFrame()
 }
 
 //==============================================================================
-void SourceAnalyzer::getSnapshot (SourceSnapshot& s, juce::uint32 parts) const
+juce::int64 SourceAnalyzer::sampleForTimeline (juce::int64 timeline) const
+{
+    const juce::SpinLock::ScopedLockType sl (lock);
+
+    for (int i = 0; i < anchorCount; ++i)
+    {
+        const auto& a = anchors[(size_t) ((anchorWrite - 1 - i + 2 * kAnchors) % kAnchors)];
+
+        if (timeline >= a.timeline && timeline <= a.timeline + a.length)
+            return a.sample + (timeline - a.timeline);
+
+        if (i == 0 && timeline > a.timeline + a.length)
+            return a.sample + a.length;   // audible point is past the newest data: show the newest
+    }
+
+    return -1;
+}
+
+void SourceAnalyzer::getSnapshot (SourceSnapshot& s, juce::uint32 parts, juce::int64 atSample) const
 {
     const juce::SpinLock::ScopedLockType sl (lock);
 
@@ -558,6 +730,10 @@ void SourceAnalyzer::getSnapshot (SourceSnapshot& s, juce::uint32 parts) const
     s.instanceId = meta.instanceId;
     s.isVirtual = isVirtual;
     s.virtualDescription = virtualDescription;
+    s.location = meta.location;
+    s.trackGuid = meta.trackGuid;
+    s.fxIndex = meta.fxIndex;
+    s.rendering = rendering;
     s.colour = theme::readable (meta.colourArgb != 0 ? juce::Colour (meta.colourArgb).withAlpha (1.0f)
                                                      : theme::paletteColour (slotIndex));
     s.sampleRate = sampleRate;
@@ -577,6 +753,13 @@ void SourceAnalyzer::getSnapshot (SourceSnapshot& s, juce::uint32 parts) const
 
     s.correlation = correlation;
     s.hasCorrelation = numChannels > 1;
+
+    for (int c = 0; c < 2; ++c)
+    {
+        s.vuDb[c] = vuDb[c];
+        s.ppm2Db[c] = ppm2Db[c];
+        s.ppm1Db[c] = ppm1Db[c];
+    }
     s.momentary = momentary;
     s.shortTerm = shortTerm;
     s.integrated = integrated;
@@ -586,6 +769,33 @@ void SourceAnalyzer::getSnapshot (SourceSnapshot& s, juce::uint32 parts) const
     s.maxMomentary = maxMomentary;
     s.maxShortTerm = maxShortTerm;
     s.loudnessSeconds = sampleRate > 0.0 ? (double) integratedSamples / sampleRate : 0.0;
+
+    // playback sync: meter state at the requested (audible) sample
+    if (atSample >= 0 && atSample < totalSamples)
+    {
+        for (int i = 0; i < levelCount; ++i)
+        {
+            const auto& f = levelFrames[(size_t) ((levelWrite - 1 - i + 2 * kLevelFrames) % kLevelFrames)];
+
+            if (f.sample <= atSample)
+            {
+                for (int c = 0; c < 2; ++c)
+                {
+                    s.peakDb[c] = f.peak[c];
+                    s.rmsDb[c] = f.rms[c];
+                    s.vuDb[c] = f.vu[c];
+                    s.ppm2Db[c] = f.ppm2[c];
+                    s.ppm1Db[c] = f.ppm1[c];
+                }
+
+                s.momentary = f.momentary;
+                s.shortTerm = f.shortTerm;
+                s.truePeakDb = f.truePeak;
+                s.correlation = f.correlation;
+                break;
+            }
+        }
+    }
 
     if ((parts & SourceSnapshot::spectrum) != 0)
     {
@@ -597,6 +807,7 @@ void SourceAnalyzer::getSnapshot (SourceSnapshot& s, juce::uint32 parts) const
         s.averageCumulative = averageCumulative;
         s.averageFrozen = averageFrozen;
         s.averageSeconds = averageSeconds;
+        s.averageVersion = averageVersion;
 
         if (averageEnabled && averageHasData)
             s.spectrumAvgDb = spectrumAvgDb;
@@ -604,12 +815,24 @@ void SourceAnalyzer::getSnapshot (SourceSnapshot& s, juce::uint32 parts) const
             s.spectrumAvgDb.clear();
     }
 
+    if ((parts & SourceSnapshot::phase) != 0)
+    {
+        s.phaseValid = phaseResult.valid;
+        s.phaseDelaySamples = phaseResult.delaySamples;
+        s.phaseCoefficient = phaseResult.coefficient;
+        s.phaseMaxLag = phaseResult.maxLag;
+        s.phaseCurve = phaseResult.curve;
+        s.phasePairA = phasePairA;
+        s.phasePairB = phasePairB;
+    }
+
     if ((parts & SourceSnapshot::scope) != 0)
     {
         s.scopeL.resize (kScopeSize);
         s.scopeR.resize (kScopeSize);
         constexpr int recentMask = kRecentSize - 1;
-        int idx = (recentPos - kScopeSize + kRecentSize) & recentMask;
+        const auto delay = atSample >= 0 ? (int) juce::jlimit<juce::int64> (0, kRecentSize - kScopeSize, totalSamples - atSample) : 0;
+        int idx = (recentPos - delay - kScopeSize + 2 * kRecentSize) & recentMask;
 
         for (int i = 0; i < kScopeSize; ++i)
         {
@@ -671,6 +894,64 @@ void SourceAnalyzer::getWaveColumns (double startSample, double samplesPerColumn
 
         if (from < i1)
             col.valid = level2.scan (from, i1, col.mn, col.mx);
+    }
+}
+
+void SourceAnalyzer::getSpectrogramColumns (double startSample, double samplesPerColumn, int numColumns,
+                                            std::vector<juce::uint8>& out, std::vector<juce::uint8>& valid, double& topFrequency) const
+{
+    out.assign ((size_t) juce::jmax (0, numColumns) * kSpecBands, 0);
+    valid.assign ((size_t) juce::jmax (0, numColumns), 0);
+
+    const juce::SpinLock::ScopedLockType sl (lock);
+    topFrequency = specTopHz;
+
+    if (specTotal == 0 || numColumns <= 0 || sampleRate <= 0.0)
+        return;
+
+    const auto first = juce::jmax<juce::int64> (0, specTotal - kSpecFrames);
+    const auto sampleOf = [this] (juce::int64 f) { return specFrameSample[(size_t) (f % kSpecFrames)]; };
+    const double maxGap = 0.1 * sampleRate;   // don't stretch a frame over more than 100 ms
+
+    // first frame whose window ends at or after s
+    const auto lowerBound = [&] (double s)
+    {
+        auto lo = first, hi = specTotal;
+
+        while (lo < hi)
+        {
+            const auto mid = (lo + hi) / 2;
+
+            if ((double) sampleOf (mid) < s) lo = mid + 1;
+            else                             hi = mid;
+        }
+
+        return lo;
+    };
+
+    for (int c = 0; c < numColumns; ++c)
+    {
+        const double s0 = startSample + c * samplesPerColumn;
+        const double s1 = s0 + samplesPerColumn;
+        auto f = lowerBound (s0);
+
+        if (f >= specTotal || (double) sampleOf (f) > s1 + maxGap)
+            continue;
+
+        auto* col = out.data() + (size_t) c * kSpecBands;
+        valid[(size_t) c] = 1;
+
+        // all frames inside the column (zoomed out), at least the nearest one (zoomed in)
+        do
+        {
+            const auto* row = specData.data() + (size_t) (f % kSpecFrames) * kSpecBands;
+
+            for (int b = 0; b < kSpecBands; ++b)
+                col[b] = juce::jmax (col[b], row[b]);
+
+            ++f;
+        }
+        while (f < specTotal && (double) sampleOf (f) <= s1);
     }
 }
 

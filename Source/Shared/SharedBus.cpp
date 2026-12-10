@@ -1,14 +1,40 @@
 #include "SharedBus.h"
 
+#include <thread>
+
 namespace am
 {
 using namespace bus;
+
+/** AM_BUS_LOG=<file>: append a diagnostic line (attach / connect / disconnect). */
+static void busLog (const juce::String& text)
+{
+    static const auto path = juce::SystemStats::getEnvironmentVariable ("AM_BUS_LOG", {});
+
+    if (path.isNotEmpty())
+        juce::File (path).appendText (juce::Time::getCurrentTime().toISO8601 (true) + "  pid "
+                                      + juce::String ((int) processIdOfThisProcess()) + "  " + text + "\n");
+}
 
 SharedBus::SharedBus()
     : region (kRegionName, kLayoutBytes)
 {
     if (region.isValid())
         layout = static_cast<Layout*> (region.getData());
+
+    // Diagnostics (inside a host there is no console): failures always go to the temp folder,
+    // and AM_BUS_LOG=<file> logs every attach.
+    const auto envLog = juce::SystemStats::getEnvironmentVariable ("AM_BUS_LOG", {});
+
+    if (layout == nullptr || envLog.isNotEmpty())
+    {
+        const auto line = juce::Time::getCurrentTime().toISO8601 (true) + "  pid " + juce::String ((int) currentProcessId())
+                        + "  " + juce::String (kRegionName) + "  " + juce::String ((juce::int64) kLayoutBytes) + " bytes  "
+                        + (layout != nullptr ? juce::String ("mapped") : juce::String (region.getError())) + "\n";
+
+        (envLog.isNotEmpty() ? juce::File (envLog)
+                             : juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("AM_bus_errors.log")).appendText (line);
+    }
 }
 
 //==============================================================================
@@ -37,14 +63,19 @@ void writeSlotMeta (SlotHeader& h, const SlotMeta& meta) noexcept
 
     storeText (h.label, meta.label);
     storeText (h.instanceId, meta.instanceId);
+    storeText (h.location, meta.location);
+    storeText (h.trackGuid, meta.trackGuid);
     h.colourArgb.store (meta.colourArgb, std::memory_order_relaxed);
+    h.fxIndex.store (meta.fxIndex, std::memory_order_relaxed);
+    h.processId.store (meta.processId, std::memory_order_relaxed);
+    h.projectKey.store (meta.projectKey, std::memory_order_relaxed);
 
     h.metaSeq.store (seq + 2, std::memory_order_release);
 }
 
 bool readSlotMeta (const SlotHeader& h, SlotMeta& meta)
 {
-    char label[AtomicText::kBytes], id[AtomicText::kBytes];
+    char label[AtomicText::kBytes], id[AtomicText::kBytes], location[AtomicText::kBytes], guid[AtomicText::kBytes];
 
     for (int attempt = 0; attempt < 8; ++attempt)
     {
@@ -55,7 +86,12 @@ bool readSlotMeta (const SlotHeader& h, SlotMeta& meta)
 
         h.label.load (label);
         h.instanceId.load (id);
+        h.location.load (location);
+        h.trackGuid.load (guid);
         const auto colour = h.colourArgb.load (std::memory_order_relaxed);
+        const auto fx = h.fxIndex.load (std::memory_order_relaxed);
+        const auto pid = h.processId.load (std::memory_order_relaxed);
+        const auto project = h.projectKey.load (std::memory_order_relaxed);
 
         std::atomic_thread_fence (std::memory_order_acquire);
 
@@ -64,6 +100,11 @@ bool readSlotMeta (const SlotHeader& h, SlotMeta& meta)
             meta.label = juce::String::fromUTF8 (label);
             meta.instanceId = juce::String::fromUTF8 (id);
             meta.colourArgb = colour;
+            meta.location = juce::String::fromUTF8 (location);
+            meta.trackGuid = juce::String::fromUTF8 (guid);
+            meta.fxIndex = fx;
+            meta.processId = pid;
+            meta.projectKey = project;
             return true;
         }
     }
@@ -80,7 +121,10 @@ BusWriter::~BusWriter()
 bool BusWriter::connect (const SlotMeta& meta)
 {
     if (! bus->isValid())
+    {
+        busLog ("connect '" + meta.label + "': bus not mapped");
         return false;
+    }
 
     disconnect();
 
@@ -115,6 +159,8 @@ bool BusWriter::connect (const SlotMeta& meta)
         slot.blockCount.store (0, std::memory_order_relaxed);
         h.sampleRate.store (sampleRate.load(), std::memory_order_relaxed);
         h.numChannels.store (numChannels.load(), std::memory_order_relaxed);
+        h.statusFlags.store (nonRealtime.load() ? statusNonRealtime : 0u, std::memory_order_relaxed);
+        h.readerPos.store (0, std::memory_order_relaxed);
 
         // clears stale audio and pre-faults the pages so the audio thread doesn't take page faults
         std::memset (slot.ring, 0, sizeof (slot.ring));
@@ -125,9 +171,11 @@ bool BusWriter::connect (const SlotMeta& meta)
 
         generation.store (newGen, std::memory_order_relaxed);
         slotIndex.store (i, std::memory_order_release);
+        busLog ("connect '" + meta.label + "' -> slot " + juce::String (i + 1));
         return true;
     }
 
+    busLog ("connect '" + meta.label + "': no free slot");
     return false;
 }
 
@@ -137,6 +185,8 @@ void BusWriter::disconnect()
 
     if (idx < 0 || ! bus->isValid())
         return;
+
+    busLog ("disconnect slot " + juce::String (idx + 1));
 
     auto expected = packOwnership (generation.load(), slotActive);
     bus->getSlot (idx)->header.ownership.compare_exchange_strong (expected,
@@ -211,6 +261,15 @@ void BusWriter::setFormat (double newSampleRate, int newNumChannels) noexcept
     }
 }
 
+void BusWriter::setNonRealtime (bool shouldBeNonRealtime) noexcept
+{
+    if (nonRealtime.exchange (shouldBeNonRealtime) == shouldBeNonRealtime)
+        return;
+
+    if (const int idx = slotIndex.load(); idx >= 0 && bus->isValid())
+        bus->getSlot (idx)->header.statusFlags.store (shouldBeNonRealtime ? statusNonRealtime : 0u, std::memory_order_relaxed);
+}
+
 void BusWriter::write (const float* const* channels, int numInputChannels, int numSamples,
                        int64_t timelineSamples, uint32_t flags) noexcept
 {
@@ -228,6 +287,20 @@ void BusWriter::write (const float* const* channels, int numInputChannels, int n
 
     const int nch = juce::jmin (numInputChannels, kMaxChannels);
     auto pos = h.writePos.load (std::memory_order_relaxed);
+
+    // Offline render runs faster than real time: wait for the monitor rather than lapping it.
+    // (Only when a monitor holds the lease; never in real time.)
+    if (nonRealtime.load (std::memory_order_relaxed))
+    {
+        const auto deadline = SharedBus::nowMs() + 3000;
+
+        while (SharedBus::nowMs() - h.readerHeartbeatMs.load (std::memory_order_relaxed) < kReaderLeaseTimeoutMs
+               && pos + (uint64_t) numSamples > h.readerPos.load (std::memory_order_acquire) + kRenderMaxAhead
+               && SharedBus::nowMs() < deadline)
+        {
+            std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        }
+    }
     int offset = 0;
 
     if (numSamples > kRingFrames)
@@ -267,6 +340,29 @@ void BusWriter::write (const float* const* channels, int numInputChannels, int n
     const auto now = SharedBus::nowMs();
     h.lastAudioMs.store (now, std::memory_order_relaxed);
     h.heartbeatMs.store (now, std::memory_order_relaxed);
+}
+
+//==============================================================================
+juce::uint32 currentProcessId() noexcept
+{
+    return (juce::uint32) processIdOfThisProcess();
+}
+
+void updateReaderLease (SlotHeader& h, uint32_t leaseId, uint64_t readPos, int64_t nowMs) noexcept
+{
+    auto lease = h.readerLease.load (std::memory_order_relaxed);
+
+    if (lease != leaseId)
+    {
+        if (nowMs - h.readerHeartbeatMs.load (std::memory_order_relaxed) < kReaderLeaseTimeoutMs)
+            return;   // another monitor holds it
+
+        if (! h.readerLease.compare_exchange_strong (lease, leaseId))
+            return;
+    }
+
+    h.readerPos.store (readPos, std::memory_order_release);
+    h.readerHeartbeatMs.store (nowMs, std::memory_order_relaxed);
 }
 
 //==============================================================================
@@ -339,9 +435,7 @@ int readSlotFrames (const Slot& slot, BusReadCursor& cursor, float* const* dest,
         return 0;
 
     // Fell too far behind: skip ahead rather than read data that is being overwritten.
-    constexpr uint64_t kGuard = kRingFrames / 4;
-
-    if (available > (uint64_t) kRingFrames - kGuard)
+    if (available > kReaderMaxLag)
     {
         cursor.readPos = w - (uint64_t) juce::jmin (maxFrames, 4096);
         available = w - cursor.readPos;

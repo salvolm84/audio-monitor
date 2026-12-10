@@ -27,6 +27,7 @@ namespace am
 
         float waveGain = 1.0f;                          // 1 .. 256 (0 .. +48 dB)
         float loudTop = 0.0f, loudRange = 48.0f;        // LUFS window [top - range, top]
+        float specCeil = -20.0f, specRange = 80.0f;     // spectrogram colour range (dBFS)
 
         static double nowMs() noexcept   { return juce::Time::getMillisecondCounterHiRes(); }
 
@@ -105,8 +106,21 @@ namespace am
             loudTop = juce::jlimit (-40.0f, 12.0f, loudTop);
         }
 
+        /** Spectrogram contrast: factor < 1 narrows the colour range. */
+        void zoomSpectrogram (double factor)
+        {
+            specRange = (float) juce::jlimit (24.0, 120.0, (double) specRange * factor);
+        }
+
+        void panSpectrogram (float db)
+        {
+            specCeil = juce::jlimit (-60.0f, 0.0f, specCeil + db);
+        }
+
         void resetZoom()
         {
+            specCeil = -20.0f;
+            specRange = 80.0f;
             spanSeconds = kDefaultSpan;
             waveGain = 1.0f;
             loudTop = 0.0f;
