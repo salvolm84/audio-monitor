@@ -6,11 +6,35 @@ namespace am
 {
 using namespace bus;
 
+/** AM_BUS_LOG=<file>: append a diagnostic line (attach / connect / disconnect). */
+static void busLog (const juce::String& text)
+{
+    static const auto path = juce::SystemStats::getEnvironmentVariable ("AM_BUS_LOG", {});
+
+    if (path.isNotEmpty())
+        juce::File (path).appendText (juce::Time::getCurrentTime().toISO8601 (true) + "  pid "
+                                      + juce::String ((int) processIdOfThisProcess()) + "  " + text + "\n");
+}
+
 SharedBus::SharedBus()
     : region (kRegionName, kLayoutBytes)
 {
     if (region.isValid())
         layout = static_cast<Layout*> (region.getData());
+
+    // Diagnostics (inside a host there is no console): failures always go to the temp folder,
+    // and AM_BUS_LOG=<file> logs every attach.
+    const auto envLog = juce::SystemStats::getEnvironmentVariable ("AM_BUS_LOG", {});
+
+    if (layout == nullptr || envLog.isNotEmpty())
+    {
+        const auto line = juce::Time::getCurrentTime().toISO8601 (true) + "  pid " + juce::String ((int) currentProcessId())
+                        + "  " + juce::String (kRegionName) + "  " + juce::String ((juce::int64) kLayoutBytes) + " bytes  "
+                        + (layout != nullptr ? juce::String ("mapped") : juce::String (region.getError())) + "\n";
+
+        (envLog.isNotEmpty() ? juce::File (envLog)
+                             : juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("AM_bus_errors.log")).appendText (line);
+    }
 }
 
 //==============================================================================
@@ -97,7 +121,10 @@ BusWriter::~BusWriter()
 bool BusWriter::connect (const SlotMeta& meta)
 {
     if (! bus->isValid())
+    {
+        busLog ("connect '" + meta.label + "': bus not mapped");
         return false;
+    }
 
     disconnect();
 
@@ -144,9 +171,11 @@ bool BusWriter::connect (const SlotMeta& meta)
 
         generation.store (newGen, std::memory_order_relaxed);
         slotIndex.store (i, std::memory_order_release);
+        busLog ("connect '" + meta.label + "' -> slot " + juce::String (i + 1));
         return true;
     }
 
+    busLog ("connect '" + meta.label + "': no free slot");
     return false;
 }
 
@@ -156,6 +185,8 @@ void BusWriter::disconnect()
 
     if (idx < 0 || ! bus->isValid())
         return;
+
+    busLog ("disconnect slot " + juce::String (idx + 1));
 
     auto expected = packOwnership (generation.load(), slotActive);
     bus->getSlot (idx)->header.ownership.compare_exchange_strong (expected,
@@ -261,11 +292,10 @@ void BusWriter::write (const float* const* channels, int numInputChannels, int n
     // (Only when a monitor holds the lease; never in real time.)
     if (nonRealtime.load (std::memory_order_relaxed))
     {
-        constexpr uint64_t margin = 4096;
         const auto deadline = SharedBus::nowMs() + 3000;
 
         while (SharedBus::nowMs() - h.readerHeartbeatMs.load (std::memory_order_relaxed) < kReaderLeaseTimeoutMs
-               && pos + (uint64_t) numSamples > h.readerPos.load (std::memory_order_acquire) + (uint64_t) kRingFrames - margin
+               && pos + (uint64_t) numSamples > h.readerPos.load (std::memory_order_acquire) + kRenderMaxAhead
                && SharedBus::nowMs() < deadline)
         {
             std::this_thread::sleep_for (std::chrono::milliseconds (1));
@@ -405,9 +435,7 @@ int readSlotFrames (const Slot& slot, BusReadCursor& cursor, float* const* dest,
         return 0;
 
     // Fell too far behind: skip ahead rather than read data that is being overwritten.
-    constexpr uint64_t kGuard = kRingFrames / 4;
-
-    if (available > (uint64_t) kRingFrames - kGuard)
+    if (available > kReaderMaxLag)
     {
         cursor.readPos = w - (uint64_t) juce::jmin (maxFrames, 4096);
         available = w - cursor.readPos;

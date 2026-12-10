@@ -144,6 +144,31 @@ if(AM_BUILD_TESTS)
     target_link_libraries(AMTests PRIVATE juce::juce_core juce::juce_events juce::juce_audio_basics juce::juce_dsp juce::juce_gui_basics
         PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 
+    # Host-side validation of the built VST3s (loads them like a DAW)
+    juce_add_console_app(AMHostTest PRODUCT_NAME "AMHostTest")
+    target_sources(AMHostTest PRIVATE
+        Tests/HostTest.cpp
+        Source/Shared/SharedMemoryRegion.cpp
+        Source/Shared/SharedBus.cpp)
+    target_include_directories(AMHostTest PRIVATE Source)
+    target_compile_definitions(AMHostTest PRIVATE
+        JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
+        JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=0)
+    target_link_libraries(AMHostTest PRIVATE juce::juce_audio_utils
+        PUBLIC juce::juce_recommended_config_flags)
+    add_dependencies(AMHostTest AMRelay_VST3 AMMonitor_VST3)
+
+    # Live check of relays inside a real host (see Tests/reaper/am_live_test.lua)
+    juce_add_console_app(AMBusProbe PRODUCT_NAME "AMBusProbe")
+    target_sources(AMBusProbe PRIVATE
+        Tests/BusProbe.cpp
+        Source/Shared/SharedMemoryRegion.cpp
+        Source/Shared/SharedBus.cpp)
+    target_include_directories(AMBusProbe PRIVATE Source)
+    target_compile_definitions(AMBusProbe PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_link_libraries(AMBusProbe PRIVATE juce::juce_core juce::juce_events juce::juce_audio_basics juce::juce_audio_formats
+        PUBLIC juce::juce_recommended_config_flags)
+
     # Analysis cost benchmark
     juce_add_console_app(AMBench PRODUCT_NAME "AMBench")
     target_sources(AMBench PRIVATE

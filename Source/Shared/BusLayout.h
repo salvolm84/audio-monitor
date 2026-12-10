@@ -45,6 +45,11 @@ namespace am::bus
 
     constexpr int64_t kReaderLeaseTimeoutMs = 1000;     // monitor stops throttling renders after this
 
+    // A reader that falls further behind than this skips ahead (real-time overrun guard) ...
+    constexpr uint64_t kReaderMaxLag = (uint64_t) kRingFrames - (uint64_t) kRingFrames / 4;
+    // ... so a throttled (offline-rendering) writer must stay well inside it.
+    constexpr uint64_t kRenderMaxAhead = (uint64_t) kRingFrames / 2;
+
     enum SlotState : uint32_t
     {
         slotFree     = 0,
