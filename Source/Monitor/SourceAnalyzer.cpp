@@ -553,6 +553,8 @@ void SourceAnalyzer::update (juce::int64 nowMs, const SpectrumAverageConfig& con
 
         if (hasAverage)
             spectrumAvgDb = averageWork;
+
+        ++averageVersion;
     }
 }
 
@@ -805,6 +807,7 @@ void SourceAnalyzer::getSnapshot (SourceSnapshot& s, juce::uint32 parts, juce::i
         s.averageCumulative = averageCumulative;
         s.averageFrozen = averageFrozen;
         s.averageSeconds = averageSeconds;
+        s.averageVersion = averageVersion;
 
         if (averageEnabled && averageHasData)
             s.spectrumAvgDb = spectrumAvgDb;

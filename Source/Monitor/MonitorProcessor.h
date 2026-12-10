@@ -119,6 +119,7 @@ namespace am
         std::vector<SavedLayout> layouts;
 
         bool syncToPlayback = true;       // REAPER: show what is being heard, not what is rendered ahead
+        int frameRate = 30;               // UI refresh (15 / 30 / 60)
         bool showAllProjects = false;     // also show relays of other projects / REAPER instances
     };
 }

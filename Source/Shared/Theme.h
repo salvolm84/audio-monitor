@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <juce_gui_basics/juce_gui_basics.h>
 
 namespace am::theme
@@ -33,9 +34,34 @@ namespace am::theme
         return c;
     }
 
-    inline juce::FontOptions font (float height, bool bold = false)
+    /** Fonts are cached: creating a juce::Font for every draw call is the single biggest
+        UI cost (font-cache lookups), while setFont() with an identical shared font is free. */
+    class FontCache final : private juce::DeletedAtShutdown
     {
-        return juce::FontOptions (height, bold ? juce::Font::bold : juce::Font::plain);
+    public:
+        ~FontCache() override   { clearSingletonInstance(); }
+
+        const juce::Font& get (float height, bool bold)
+        {
+            const int key = juce::roundToInt (height * 20.0f) * 2 + (bold ? 1 : 0);
+            auto it = fonts.find (key);
+
+            if (it == fonts.end())
+                it = fonts.emplace (key, juce::Font (juce::FontOptions (height, bold ? juce::Font::bold : juce::Font::plain))).first;
+
+            return it->second;
+        }
+
+        JUCE_DECLARE_SINGLETON_INLINE (FontCache, false)
+
+    private:
+        std::map<int, juce::Font> fonts;
+    };
+
+    /** UI fonts (message thread only). */
+    inline juce::Font font (float height, bool bold = false)
+    {
+        return FontCache::getInstance()->get (height, bold);
     }
 
     /** Dark look-and-feel shared by both editors. */

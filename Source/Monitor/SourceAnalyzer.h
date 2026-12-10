@@ -62,6 +62,7 @@ namespace am
         double spectrumAvgBinHz = 0.0;
         bool averageEnabled = false, averageCumulative = false, averageFrozen = false;
         double averageSeconds = 0.0;        // audible time inside the average
+        juce::uint32 averageVersion = 0;    // changes whenever spectrumAvgDb changes
         std::vector<float> scopeL, scopeR;
 
         // phase / delay between the pair (L/R of a relay, first two members of a virtual track)
@@ -250,6 +251,7 @@ namespace am
         std::vector<float> spectrumDb, spectrumAvgDb;
         bool averageEnabled = false, averageCumulative = false, averageFrozen = false, averageHasData = false;
         double averageSeconds = 0.0;
+        juce::uint32 averageVersion = 0;
 
         std::vector<float> recentL, recentR;               // kRecentSize rings (FFT / scope)
         int recentPos = 0;

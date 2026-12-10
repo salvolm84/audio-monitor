@@ -232,6 +232,7 @@ void MonitorProcessor::getStateInformation (juce::MemoryBlock& dest)
     writeViewState (state);
 
     state.setProperty ("syncPlayback", settings.syncToPlayback, nullptr);
+    state.setProperty ("frameRate", settings.frameRate, nullptr);
     state.setProperty ("allProjects", settings.showAllProjects, nullptr);
     state.setProperty ("resetOnPlay", resetOnPlay.load(), nullptr);
     state.setProperty ("width", settings.editorWidth, nullptr);
@@ -317,6 +318,7 @@ void MonitorProcessor::setStateInformation (const void* data, int size)
     readViewState (state);
 
     settings.syncToPlayback = (bool) state.getProperty ("syncPlayback", true);
+    settings.frameRate = juce::jlimit (10, 60, (int) state.getProperty ("frameRate", 30));
     settings.showAllProjects = (bool) state.getProperty ("allProjects", false);
     applyProjectScope();
     settings.editorWidth = (int) state.getProperty ("width", 1320);

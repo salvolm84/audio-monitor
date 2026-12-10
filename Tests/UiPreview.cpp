@@ -172,6 +172,22 @@ int main (int argc, char** argv)
 
     pump (6000);   // let loudness / waveform history fill
 
+    // profiling: AM_BENCH_ONLY=<view index> repaints that view for AM_BENCH_FRAMES frames and exits
+    if (const auto only = juce::SystemStats::getEnvironmentVariable ("AM_BENCH_ONLY", {}); only.isNotEmpty())
+    {
+        monitor.getSettings().viewMode = viewDisplayOrder[(size_t) juce::jlimit (0, (int) std::size (viewDisplayOrder) - 1, only.getIntValue())];
+        dynamic_cast<MonitorEditor*> (editor.get())->settingsChanged();
+        pump (300);
+        const int frames = juce::jmax (1, juce::SystemStats::getEnvironmentVariable ("AM_BENCH_FRAMES", "300").getIntValue());
+
+        for (int i = 0; i < frames; ++i)
+            (void) editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.0f);
+
+        feeder.stopThread (1000);
+        editor.reset();
+        return 0;
+    }
+
     auto save = [&] (const juce::String& name)
     {
         pump (400);
@@ -397,6 +413,42 @@ int main (int argc, char** argv)
 
     mon->keyPressed (juce::KeyPress ('?'));
     save ("help_overlay");
+    mon->keyPressed (juce::KeyPress (juce::KeyPress::escapeKey));
+    pump (100);
+
+    // --- UI cost: full-editor repaint per view (all visible tiles) ----------------
+    settings.hiddenSources.clear();
+    settings.spectrumOverlays.clear();
+    settings.activeReference = {};
+    settings.spectrumDifference = false;
+    std::printf ("\nUI paint time, %d tiles at %dx%d:\n", (int) monitor.getEngine().getAnalyzers().size(), editor->getWidth(), editor->getHeight());
+
+    for (const auto mode : viewDisplayOrder)
+    {
+        settings.viewMode = mode;
+        apply();
+        pump (300);
+
+        static const int frames = juce::jmax (1, juce::SystemStats::getEnvironmentVariable ("AM_BENCH_FRAMES", "20").getIntValue());
+        const auto start = juce::Time::getMillisecondCounterHiRes();
+
+        for (int i = 0; i < frames; ++i)
+            (void) editor->createComponentSnapshot (editor->getLocalBounds(), true, 1.0f);
+
+        const auto ms = (juce::Time::getMillisecondCounterHiRes() - start) / frames;
+
+        // what the plug-in actually repaints each frame: the tiles (+ the small sidebar list)
+        const auto tileStart = juce::Time::getMillisecondCounterHiRes();
+
+        for (int i = 0; i < frames; ++i)
+            for (auto* child : editor->getChildren())
+                if (dynamic_cast<SourceTile*> (child) != nullptr && child->isVisible())
+                    (void) child->createComponentSnapshot (child->getLocalBounds(), false, 1.0f);
+
+        const auto tileMs = (juce::Time::getMillisecondCounterHiRes() - tileStart) / frames;
+        std::printf ("  %-12s full editor %5.2f ms   tiles only %5.2f ms / frame  (%4.1f %% of a core at 30 fps)\n",
+                     viewModeName (mode).toRawUTF8(), ms, tileMs, tileMs * 30.0 / 10.0);
+    }
 
     feeder.stopThread (1000);
     editor.reset();

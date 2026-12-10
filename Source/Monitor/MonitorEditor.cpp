@@ -269,7 +269,7 @@ MonitorEditor::MonitorEditor (MonitorProcessor& p)
     setResizeLimits (1140, 480, 4000, 3000);
     setSize (monitor.getSettings().editorWidth, monitor.getSettings().editorHeight);
 
-    startTimerHz (30);
+    startTimerHz (monitor.getSettings().frameRate);
 }
 
 MonitorEditor::~MonitorEditor()
@@ -281,6 +281,7 @@ MonitorEditor::~MonitorEditor()
 
 void MonitorEditor::settingsChanged()
 {
+    startTimerHz (monitor.getSettings().frameRate);
     updateControlsFromSettings();
     resized();
 }
@@ -1153,6 +1154,18 @@ void MonitorEditor::showMoreMenu()
     juce::PopupMenu menu;
     menu.addSubMenu ("Export", exportMenu, ! tiles.empty());
     menu.addSubMenu ("Layouts", layoutMenu);
+    juce::PopupMenu rateMenu;
+
+    for (int fps : { 15, 30, 60 })
+    {
+        rateMenu.addItem (juce::String (fps) + " fps" + (fps == 15 ? "  (lowest CPU)" : ""), true, monitor.getSettings().frameRate == fps, [this, fps]
+        {
+            monitor.getSettings().frameRate = fps;
+            startTimerHz (fps);
+        });
+    }
+
+    menu.addSubMenu ("Display rate", rateMenu);
     menu.addSeparator();
     menu.addItem ("Shortcuts & gestures  (?)", [this] { showHelp(); });
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&moreButton));

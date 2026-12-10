@@ -323,7 +323,10 @@ void SourceTile::refresh (bool visible)
     if (displayName.isEmpty())
         displayName = snap.label;
 
-    if (visible)
+    // sources that aren't receiving audio change little: repaint them at ~4 fps
+    idleFrames = (snap.receiving || ! snap.alive) ? 0 : idleFrames + 1;
+
+    if (visible && (idleFrames == 0 || idleFrames % 8 == 1))
         repaint();
 }
 
@@ -466,7 +469,39 @@ void SourceTile::paint (juce::Graphics& g)
     }
 }
 
+void SourceTile::drawCached (juce::Graphics& g, CachedLayer& layer, juce::Rectangle<int> area, const juce::String& key,
+                             const std::function<void (juce::Graphics&)>& draw)
+{
+    if (area.isEmpty())
+        return;
+
+    const float scale = juce::jmax (1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+    const int w = (int) std::ceil ((float) area.getWidth() * scale), h = (int) std::ceil ((float) area.getHeight() * scale);
+
+    if (layer.key != key || ! juce::approximatelyEqual (layer.scale, scale) || layer.image.getWidth() != w || layer.image.getHeight() != h)
+    {
+        layer.image = juce::Image (juce::Image::ARGB, w, h, true);
+        juce::Graphics ig (layer.image);
+        ig.addTransform (juce::AffineTransform::translation ((float) -area.getX(), (float) -area.getY()).scaled (scale));
+        draw (ig);
+        layer.key = key;
+        layer.scale = scale;
+    }
+
+    g.drawImage (layer.image, area.toFloat());
+}
+
 void SourceTile::drawHeader (juce::Graphics& g, juce::Rectangle<int> r)
+{
+    juce::String key;
+    key << displayName << '|' << (int) snap.alive << (int) snap.rendering << (int) snap.receiving << '|' << snap.sampleRate << '|'
+        << snap.numChannels << '|' << snap.location << '|' << snap.virtualDescription << '|' << (int) snap.isVirtual << '|'
+        << (int) getEffectiveView() << (int) monitor.getSettings().viewMode << '|' << (int) snap.colour.getARGB() << '|' << r.toString();
+
+    drawCached (g, headerLayer, r, key, [this, r] (juce::Graphics& lg) { drawHeaderContent (lg, r); });
+}
+
+void SourceTile::drawHeaderContent (juce::Graphics& g, juce::Rectangle<int> r)
 {
     g.setColour (theme::panelRaised);
     g.fillRect (r);
@@ -631,26 +666,34 @@ void SourceTile::drawMeters (juce::Graphics& g, juce::Rectangle<int> r)
     const float meterTop = barsArea.getY() + 7.0f;   // aligned below the clip LEDs
     juce::Rectangle<float> meterRange (barsArea.getX(), meterTop, barsArea.getWidth(), barsArea.getBottom() - meterTop);
 
-    // scale
+    // scale (static: cached)
     if (showScale)
     {
-        g.setFont (theme::font (9.5f));
-        float lastY = -100.0f;
+        const auto layerArea = juce::Rectangle<int>::leftTopRightBottom (scaleArea.getX(), scaleArea.getY() - 6,
+                                                                         juce::roundToInt (barsArea.getRight()) + 1, scaleArea.getBottom() + 6);
+        juce::String key;
+        key << (int) standard << '|' << layerArea.toString() << '|' << meterRange.toString();
 
-        for (const auto& [units, label] : sc.ticks)
+        drawCached (g, meterScaleLayer, layerArea, key, [&] (juce::Graphics& lg)
         {
-            const float y = meterRange.getBottom() - meterRange.getHeight() * sc.norm (units);
+            lg.setFont (theme::font (9.5f));
+            float lastY = -100.0f;
 
-            if (std::abs (y - lastY) < 11.0f)
-                continue;   // too dense for this height
+            for (const auto& [units, label] : sc.ticks)
+            {
+                const float y = meterRange.getBottom() - meterRange.getHeight() * sc.norm (units);
 
-            lastY = y;
-            g.setColour (units >= sc.badAt ? theme::bad.withAlpha (0.8f) : theme::textDim);
-            g.drawText (label, juce::Rectangle<float> ((float) scaleArea.getX(), y - 6.0f, (float) scaleArea.getWidth() - 4.0f, 12.0f),
-                        juce::Justification::centredRight, false);
-            g.setColour (theme::grid.withAlpha (0.6f));
-            g.fillRect ((float) scaleArea.getRight() - 2.0f, y, barsArea.getRight() - (float) scaleArea.getRight() + 2.0f, 1.0f);
-        }
+                if (std::abs (y - lastY) < 11.0f)
+                    continue;   // too dense for this height
+
+                lastY = y;
+                lg.setColour (units >= sc.badAt ? theme::bad.withAlpha (0.8f) : theme::textDim);
+                lg.drawText (label, juce::Rectangle<float> ((float) scaleArea.getX(), y - 6.0f, (float) scaleArea.getWidth() - 4.0f, 12.0f),
+                             juce::Justification::centredRight, false);
+                lg.setColour (theme::grid.withAlpha (0.6f));
+                lg.fillRect ((float) scaleArea.getRight() - 2.0f, y, barsArea.getRight() - (float) scaleArea.getRight() + 2.0f, 1.0f);
+            }
+        });
     }
 
     float x = barsArea.getX();
@@ -809,14 +852,43 @@ void SourceTile::drawWaveform (juce::Graphics& g, juce::Rectangle<int> r)
             {
                 const float mid = plot.getY() + laneHeight * ((float) lane + 0.5f);
                 const float half = laneHeight * 0.5f - 1.0f;
-                juce::RectangleList<float> peaks;
+                // one filled outline per run of valid columns (much cheaper than per-column rects)
+                juce::Path envelope;
+                int runStart = -1;
+
+                const auto flush = [&] (int end)
+                {
+                    if (runStart < 0)
+                        return;
+
+                    envelope.startNewSubPath (plot.getX() + (float) runStart, envelopeTop[(size_t) runStart]);
+
+                    for (int x = runStart + 1; x < end; ++x)
+                        envelope.lineTo (plot.getX() + (float) x + 0.5f, envelopeTop[(size_t) x]);
+
+                    envelope.lineTo (plot.getX() + (float) end, envelopeTop[(size_t) end - 1]);
+                    envelope.lineTo (plot.getX() + (float) end, envelopeBottom[(size_t) end - 1]);
+
+                    for (int x = end - 1; x > runStart; --x)
+                        envelope.lineTo (plot.getX() + (float) x + 0.5f, envelopeBottom[(size_t) x]);
+
+                    envelope.lineTo (plot.getX() + (float) runStart, envelopeBottom[(size_t) runStart]);
+                    envelope.closeSubPath();
+                    runStart = -1;
+                };
+
+                envelopeTop.resize ((size_t) width);
+                envelopeBottom.resize ((size_t) width);
 
                 for (int x = 0; x < width; ++x)
                 {
                     const auto& col = columns[(size_t) x];
 
                     if (! col.valid)
+                    {
+                        flush (x);
                         continue;
+                    }
 
                     float lo, hi;
 
@@ -825,12 +897,16 @@ void SourceTile::drawWaveform (juce::Graphics& g, juce::Rectangle<int> r)
                     else                  { lo = col.mn[0]; hi = col.mx[0]; }
 
                     const float yTop = mid - scaled (hi) * half;
-                    const float yBottom = mid - scaled (lo) * half;
-                    peaks.addWithoutMerging ({ plot.getX() + (float) x, yTop, 1.0f, juce::jmax (1.0f, yBottom - yTop) });
+                    envelopeTop[(size_t) x] = yTop;
+                    envelopeBottom[(size_t) x] = juce::jmax (yTop + 1.0f, mid - scaled (lo) * half);
+
+                    if (runStart < 0)
+                        runStart = x;
                 }
 
+                flush (width);
                 g.setColour (snap.colour.withAlpha (0.9f));
-                g.fillRectList (peaks);
+                g.fillPath (envelope);
             }
         }
         else
@@ -1081,8 +1157,17 @@ void SourceTile::drawSpectrum (juce::Graphics& g, juce::Rectangle<int> r)
         g.fillPath (fill);
     };
 
-    if (reference != nullptr)
+    // the average and reference curves change rarely: re-evaluate only when they or the geometry change
+    const int geometryKey = juce::String (juce::String (plot.getX()) + "/" + juce::String (plot.getWidth()) + "/"
+                                          + juce::String (smoothing) + "/" + juce::String (tilt)).hashCode();
+    const bool geometryChanged = geometryKey != curveCacheKey;
+    curveCacheKey = geometryKey;
+
+    if (reference != nullptr && (geometryChanged || refCacheId != reference->id || curveRef.size() != (size_t) numPoints))
+    {
         evaluate (reference->db, reference->binHz, curveRef);
+        refCacheId = reference->id;
+    }
 
     const bool hasAverage = snap.averageEnabled && snap.spectrumAvgDb.size() > 1 && snap.spectrumAvgBinHz > 0.0;
     evaluate (snap.spectrumDb, snap.spectrumBinHz, curveLive);
@@ -1107,18 +1192,23 @@ void SourceTile::drawSpectrum (juce::Graphics& g, juce::Rectangle<int> r)
         g.setColour (snap.colour.withAlpha (0.35f));
         g.strokePath (toPath (curveLive), juce::PathStrokeType (1.0f));
 
-        evaluate (snap.spectrumAvgDb, snap.spectrumAvgBinHz, curveAvg);
+        if (geometryChanged || avgCacheVersion != snap.averageVersion || curveAvg.size() != (size_t) numPoints)
+        {
+            evaluate (snap.spectrumAvgDb, snap.spectrumAvgBinHz, curveAvg);
+            avgCacheVersion = snap.averageVersion;
+        }
+
         const auto average = toPath (curveAvg);
         fillUnder (average, 0.28f);
         g.setColour (snap.averageFrozen ? snap.colour.interpolatedWith (theme::warn, 0.35f) : snap.colour);
-        g.strokePath (average, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved));
+        g.strokePath (average, juce::PathStrokeType (2.2f));
     }
     else
     {
         const auto live = toPath (curveLive);
         fillUnder (live, 0.35f);
         g.setColour (snap.colour);
-        g.strokePath (live, juce::PathStrokeType (1.4f, juce::PathStrokeType::curved));
+        g.strokePath (live, juce::PathStrokeType (1.4f));
     }
 
     // overlays: other sources' curves (their average when available) in their own colours
@@ -1149,7 +1239,7 @@ void SourceTile::drawSpectrum (juce::Graphics& g, juce::Rectangle<int> r)
                     continue;
 
                 g.setColour (overlaySnap.colour.withAlpha (0.9f));
-                g.strokePath (toPath (curveOverlay), juce::PathStrokeType (1.4f, juce::PathStrokeType::curved));
+                g.strokePath (toPath (curveOverlay), juce::PathStrokeType (1.4f));
                 legend.add (overlaySnap.label);
                 legendColours.add (overlaySnap.colour);
             }
@@ -1763,27 +1853,40 @@ void SourceTile::drawScope (juce::Graphics& g, juce::Rectangle<int> r)
         scopeGain += (wanted - scopeGain) * (wanted < scopeGain ? 0.5f : 0.05f);
 
         const float scale = radius * scopeGain;
-        juce::RectangleList<float> dots;
 
-        for (int i = 0; i < n; ++i)
+        // plot the dots into a small image (one blit instead of ~1000 rectangles)
+        if (! scopeImage.isValid() || scopeImage.getWidth() != size)
+            scopeImage = juce::Image (juce::Image::ARGB, size, size, true);
+        else
+            scopeImage.clear (scopeImage.getBounds());
+
         {
-            const float l = snap.scopeL[(size_t) i], rr = snap.scopeR[(size_t) i];
-            float px = (rr - l) * 0.5f * scale;
-            float py = (l + rr) * 0.5f * scale;
+            juce::Image::BitmapData bitmap (scopeImage, juce::Image::BitmapData::readWrite);
+            const auto colour = snap.colour;
 
-            const float len = std::sqrt (px * px + py * py);
-
-            if (len > radius)
+            for (int i = 0; i < n; ++i)
             {
-                px *= radius / len;
-                py *= radius / len;
-            }
+                const float l = snap.scopeL[(size_t) i], rr = snap.scopeR[(size_t) i];
+                float px = (rr - l) * 0.5f * scale;
+                float py = (l + rr) * 0.5f * scale;
+                const float len = std::sqrt (px * px + py * py);
 
-            dots.addWithoutMerging ({ centre.x + px - 0.75f, centre.y - py - 0.75f, 1.5f, 1.5f });
+                if (len > radius - 1.0f)
+                {
+                    px *= (radius - 1.0f) / len;
+                    py *= (radius - 1.0f) / len;
+                }
+
+                const int ix = juce::jlimit (0, size - 1, (int) (radius + px));
+                const int iy = juce::jlimit (0, size - 1, (int) (radius - py));
+                auto* pixel = reinterpret_cast<juce::PixelARGB*> (bitmap.getPixelPointer (ix, iy));
+                const int a = juce::jmin (255, (int) pixel->getAlpha() + 110);   // dense areas get brighter
+                pixel->setARGB ((juce::uint8) a, colour.getRed(), colour.getGreen(), colour.getBlue());
+                pixel->premultiply();
+            }
         }
 
-        g.setColour (snap.colour.withAlpha (0.55f));
-        g.fillRectList (dots);
+        g.drawImageAt (scopeImage, (int) square.getX(), (int) square.getY());
 
         if (scopeGain > 1.05f && size > 120)
         {

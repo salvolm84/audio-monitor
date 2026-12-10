@@ -144,6 +144,21 @@ if(AM_BUILD_TESTS)
     target_link_libraries(AMTests PRIVATE juce::juce_core juce::juce_events juce::juce_audio_basics juce::juce_dsp juce::juce_gui_basics
         PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 
+    # Analysis cost benchmark
+    juce_add_console_app(AMBench PRODUCT_NAME "AMBench")
+    target_sources(AMBench PRIVATE
+        Tests/Benchmark.cpp
+        Source/Monitor/Dsp/LoudnessMeter.cpp
+        Source/Monitor/Dsp/PhaseCorrelator.cpp
+        Source/Monitor/SourceAnalyzer.cpp
+        Source/Monitor/VirtualMixer.cpp
+        Source/Shared/SharedMemoryRegion.cpp
+        Source/Shared/SharedBus.cpp)
+    target_include_directories(AMBench PRIVATE Source)
+    target_compile_definitions(AMBench PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_link_libraries(AMBench PRIVATE juce::juce_core juce::juce_events juce::juce_audio_basics juce::juce_dsp juce::juce_gui_basics
+        PUBLIC juce::juce_recommended_config_flags)
+
     # Offscreen UI preview: simulated relays -> real Monitor editor -> PNGs
     juce_add_console_app(AMPreview PRODUCT_NAME "AMPreview")
     target_sources(AMPreview PRIVATE

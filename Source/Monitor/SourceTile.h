@@ -67,6 +67,14 @@ namespace am
         double getEndSample (const TimeView&);
 
         void drawHeader   (juce::Graphics&, juce::Rectangle<int>);
+        void drawHeaderContent (juce::Graphics&, juce::Rectangle<int>);
+
+        /** Static parts (text, grids) are drawn once into an image at the display's pixel
+            density and blitted until `key` changes: text layout is the main UI cost. */
+        struct CachedLayer { juce::Image image; juce::String key; float scale = 0.0f; };
+        static void drawCached (juce::Graphics&, CachedLayer&, juce::Rectangle<int> area, const juce::String& key,
+                                const std::function<void (juce::Graphics&)>& draw);
+        CachedLayer headerLayer, meterScaleLayer;
         void drawMeters   (juce::Graphics&, juce::Rectangle<int>);
         void drawWaveform (juce::Graphics&, juce::Rectangle<int>);
         void drawSpectrum (juce::Graphics&, juce::Rectangle<int>);
@@ -110,7 +118,14 @@ namespace am
         SourceSnapshot overlaySnap;
         std::vector<std::pair<juce::String, juce::String>> overlaySources;   // menu snapshot
         std::vector<juce::uint8> specColumns, specValid;
-        juce::Image specImage;
+        juce::Image specImage, scopeImage;
+        std::vector<float> envelopeTop, envelopeBottom;
+        int idleFrames = 0;
+
+        // cached average / reference curves (they change ~10x/s, the plot repaints 30x/s)
+        juce::uint32 avgCacheVersion = 0;
+        juce::String refCacheId;
+        int curveCacheKey = 0;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SourceTile)
     };
