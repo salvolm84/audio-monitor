@@ -18,7 +18,7 @@ namespace
             : kind (k), numChannels (channels), id (juce::Uuid().toDashedString())
         {
             writer.setFormat (48000.0, channels);
-            writer.connect ({ label, id, colour });
+            writer.connect (SlotMeta::make (label, id, colour));
         }
 
         void render (int n)

@@ -5,6 +5,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "AnalysisEngine.h"
 #include "TimeView.h"
+#include "Shared/ReaperHost.h"
 
 namespace am
 {
@@ -45,12 +46,16 @@ namespace am
         bool sidebarVisible = true;
 
         std::vector<VirtualSourceDef> virtualSources; // sums of relays, analysed like relays
+
+        bool syncToPlayback = true;       // REAPER: show what is being heard, not what is rendered ahead
+        bool showAllProjects = false;     // also show relays of other projects / REAPER instances
     };
 }
 
 /** AM Monitor: the global dashboard. Audio passes through untouched; all the
     analysis happens on AnalysisEngine's thread, fed by the AM Relay instances. */
-class MonitorProcessor final : public juce::AudioProcessor
+class MonitorProcessor final : public juce::AudioProcessor,
+                               private juce::Timer
 {
 public:
     MonitorProcessor();
@@ -80,6 +85,18 @@ public:
     void getStateInformation (juce::MemoryBlock&) override;
     void setStateInformation (const void*, int) override;
 
+    juce::VST3ClientExtensions* getVST3ClientExtensions() override   { return &reaper; }
+
+    //==============================================================================
+    // REAPER integration (message thread). All of these do nothing outside REAPER.
+    bool isInReaper() const noexcept                     { return reaper.isAvailable(); }
+    am::ReaperHost::PlayState getAudiblePosition() const { return reaper.getAudiblePosition(); }
+    bool selectTrack (const juce::String& trackGuid);
+    bool showRelayFx (const juce::String& trackGuid, int fxIndex);
+    bool showTrackFxChain (const juce::String& trackGuid);
+
+    /** Applies the project scope (own project + "show all") to the engine. */
+    void applyProjectScope();
     //==============================================================================
     am::AnalysisEngine& getEngine() noexcept             { return engine; }
     am::MonitorSettings& getSettings() noexcept          { return settings; }
@@ -97,6 +114,9 @@ public:
     void setResetOnPlay (bool shouldReset) noexcept      { resetOnPlay = shouldReset; }
 
 private:
+    void timerCallback() override   { applyProjectScope(); }
+
+    am::ReaperHost reaper;
     am::AnalysisEngine engine;
     am::MonitorSettings settings;
     std::atomic<bool> resetOnPlay { false };

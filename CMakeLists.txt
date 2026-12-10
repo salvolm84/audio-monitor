@@ -20,10 +20,14 @@ set(AM_SHARED_SOURCES
     Source/Shared/SharedMemoryRegion.cpp
     Source/Shared/SharedBus.h
     Source/Shared/SharedBus.cpp
+    Source/Shared/ReaperHost.h
+    Source/Shared/ReaperHost.cpp
     Source/Shared/Theme.h)
 
 function(am_configure_target target)
-    target_include_directories(${target} PRIVATE Source)
+    # VST3 SDK headers (for REAPER's IReaperHostApplication, see Source/Shared/ReaperHost.cpp)
+    target_include_directories(${target} PRIVATE Source
+        "${JUCE_DIR}/modules/juce_audio_processors_headless/format_types/VST3_SDK")
 
     target_compile_definitions(${target}
         PUBLIC

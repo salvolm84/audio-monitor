@@ -26,6 +26,8 @@ namespace am
         std::function<void (const juce::String& id)> onSolo;
         std::function<void (bool shown)> onSetAll;
         std::function<void()> onNewVirtual;
+        std::function<void (bool)> onShowOtherProjects;
+        void setShowOtherProjects (bool shown)   { otherProjectsToggle.setToggleState (shown, juce::dontSendNotification); }
         std::function<void (const juce::String& id, bool isVirtual)> onRowMenu;
 
         void paint (juce::Graphics&) override;
@@ -53,6 +55,7 @@ namespace am
         juce::Viewport viewport;
         juce::TextButton allButton { "All" }, noneButton { "None" };
         juce::TextButton newVirtualButton { "+ Virtual track" };
+        juce::ToggleButton otherProjectsToggle { "Show other projects" };
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SourceSidebar)
     };

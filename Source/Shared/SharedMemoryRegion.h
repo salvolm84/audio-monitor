@@ -5,6 +5,9 @@
 
 namespace am
 {
+    /** Id of the current OS process. */
+    unsigned long processIdOfThisProcess() noexcept;
+
     /** A named, zero-initialised shared-memory mapping that is visible to every
         process of the current user (POSIX shm on macOS/Linux, a pagefile-backed
         file mapping on Windows). The region is never unlinked: other processes

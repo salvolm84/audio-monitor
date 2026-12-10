@@ -38,6 +38,15 @@ namespace am
             excludes a member whose relay is gone. Returns the number of frames. */
         int produce (std::vector<float>& outL, std::vector<float>& outR, const std::vector<bool>& present);
 
+        /** Timeline position of the last produced block, if every contributing member was
+            on the host timeline (false while aligned on arrival). */
+        bool lastOutputHasTimeline() const noexcept    { return lastHasTimeline; }
+        juce::int64 lastOutputTimeline() const noexcept { return lastOutputStart; }
+
+        /** Per-member, gain-applied, aligned mono of the last produced block (for phase
+            analysis between members). Empty for members without data in that block. */
+        const std::vector<float>& lastMemberMono (int member) const { return memberMono[(size_t) member]; }
+
     private:
         struct Member
         {
@@ -60,6 +69,9 @@ namespace am
         double sampleRate = 0.0;
         juce::int64 position = 0;               // next output timeline position
         bool positionValid = false;
+        bool lastHasTimeline = false;
+        juce::int64 lastOutputStart = 0;
+        std::vector<std::vector<float>> memberMono;
         int resyncs = 0;
     };
 }

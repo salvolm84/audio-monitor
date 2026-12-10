@@ -3,7 +3,7 @@
 
 namespace am
 {
-static constexpr int kHeaderHeight = 34, kFooterHeight = 58;
+static constexpr int kHeaderHeight = 34, kFooterHeight = 84;
 
 SourceSidebar::SourceSidebar()
 {
@@ -25,6 +25,10 @@ SourceSidebar::SourceSidebar()
     newVirtualButton.setTooltip ("Mix two or more sources into a virtual track");
     newVirtualButton.onClick = [this] { if (onNewVirtual != nullptr) onNewVirtual(); };
     addAndMakeVisible (newVirtualButton);
+
+    otherProjectsToggle.setTooltip ("Also show relays of other REAPER projects / instances on this computer");
+    otherProjectsToggle.onClick = [this] { if (onShowOtherProjects != nullptr) onShowOtherProjects (otherProjectsToggle.getToggleState()); };
+    addAndMakeVisible (otherProjectsToggle);
 }
 
 void SourceSidebar::setRows (std::vector<Row> newRows)
@@ -73,6 +77,7 @@ void SourceSidebar::resized()
     allButton.setBounds (header.removeFromRight (36));
 
     auto footer = bounds.removeFromBottom (kFooterHeight);
+    otherProjectsToggle.setBounds (footer.removeFromTop (26).reduced (8, 2));
     newVirtualButton.setBounds (footer.removeFromTop (38).reduced (10, 6));
     viewport.setBounds (bounds);
     list.setSize (viewport.getMaximumVisibleWidth(), juce::jmax (bounds.getHeight(), (int) rows.size() * List::rowHeight));

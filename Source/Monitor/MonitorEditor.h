@@ -52,7 +52,8 @@ private:
 
     // time bar
     juce::TextButton liveButton { "Live" };
-    juce::ToggleButton linkToggle { "Link zoom & position" };
+    juce::ToggleButton linkToggle { "Link views" };
+    juce::ToggleButton syncToggle { "Sync to playback" };
     juce::TextButton resetZoomButton { "Reset zoom" };
 
     // spectrum group (second bar)
@@ -65,6 +66,7 @@ private:
     std::vector<std::unique_ptr<am::SourceTile>> tiles;   // display order
     juce::Rectangle<int> topBar, timeBar, tileArea;
     bool layoutDirty = true;
+    bool renderBannerShown = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MonitorEditor)
 };

@@ -439,7 +439,7 @@ int main()
 
         a.setFormat (48000.0, 2);
         b.setFormat (44100.0, 1);
-        const bool connected = a.connect ({ "Test A", "test-a", 0 }) && b.connect ({ "Test B", "test-b", 0 });
+        const bool connected = a.connect (SlotMeta::make ("Test A", "test-a")) && b.connect (SlotMeta::make ("Test B", "test-b"));
         expectTrue ("two writers connect", connected);
         expectTrue ("writers get distinct slots", a.getSlotIndex() != b.getSlotIndex());
 

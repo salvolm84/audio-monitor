@@ -19,6 +19,15 @@
 
 namespace am
 {
+unsigned long processIdOfThisProcess() noexcept
+{
+   #if defined (_WIN32)
+    return (unsigned long) GetCurrentProcessId();
+   #else
+    return (unsigned long) getpid();
+   #endif
+}
+
 #if defined (_WIN32)
 
 SharedMemoryRegion::SharedMemoryRegion (const char* name, size_t sizeInBytes)

@@ -27,6 +27,10 @@ namespace am
         void setDisplayName (const juce::String& name)   { displayName = name; }
         const juce::String& getDisplayName() const       { return displayName; }
         void setFocused (bool f)                         { focused = f; }
+
+        /** REAPER playback sync: the project position being heard (seconds), if any. */
+        void setPlaybackPosition (bool active, double seconds) noexcept { playbackActive = active; playbackSeconds = seconds; }
+        bool isSyncedToPlayback() const noexcept         { return synced; }
         ViewMode getEffectiveView() const;
 
         /** The view this tile currently follows (shared when linked). */
@@ -74,6 +78,10 @@ namespace am
         float scopeGain = 1.0f;
 
         TimeView localView;
+
+        bool playbackActive = false, synced = false;
+        double playbackSeconds = 0.0;
+        juce::int64 liveEnd = 0;   // right edge of a live view: newest sample, or the audible one
 
         // per-hold anchor on this source's timeline, so a held view never jitters
         juce::uint32 anchorHoldId = 0;

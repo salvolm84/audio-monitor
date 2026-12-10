@@ -7,6 +7,7 @@ void VirtualMixer::prepare (const std::vector<float>& linearGains, double newSam
     sampleRate = newSampleRate;
     members.clear();
     members.resize (linearGains.size());
+    memberMono.assign (linearGains.size(), {});
 
     const int capacity = juce::jmax (1, juce::roundToInt (kFifoSeconds * sampleRate));
 
@@ -216,11 +217,20 @@ int VirtualMixer::produce (std::vector<float>& outL, std::vector<float>& outR, c
     outR.assign ((size_t) n, 0.0f);
 
     const auto end = position + n;
+    lastHasTimeline = true;
+    lastOutputStart = position;
 
-    for (auto& m : members)
+    for (size_t mi = 0; mi < members.size(); ++mi)
     {
+        auto& m = members[mi];
+        auto& mono = memberMono[mi];
+        mono.clear();
+
         if (m.mode == -1 || m.fill == 0)
             continue;
+
+        lastHasTimeline = lastHasTimeline && m.mode == 1;
+        mono.assign ((size_t) n, 0.0f);
 
         const auto from = juce::jmax (position, m.headT);
         const auto until = juce::jmin (end, m.endT());
@@ -229,8 +239,10 @@ int VirtualMixer::produce (std::vector<float>& outL, std::vector<float>& outR, c
         {
             const auto idx = (size_t) ((m.start + (int) (t - m.headT)) % m.capacity);
             const auto o = (size_t) (t - position);
-            outL[o] += m.gain * m.l[idx];
-            outR[o] += m.gain * m.r[idx];
+            const float l = m.gain * m.l[idx], r = m.gain * m.r[idx];
+            outL[o] += l;
+            outR[o] += r;
+            mono[o] = 0.5f * (l + r);
         }
 
         if (end > m.headT)

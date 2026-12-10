@@ -44,6 +44,17 @@ namespace am
 
         static constexpr int kVirtualSlotBase = 1000;   // slotIndex of virtual analyzers
 
+        /** Only relays of this host project are analysed (0 = unknown: show everything),
+            unless showAllProjects is set. */
+        void setProjectScope (juce::uint64 projectKey, bool showAllProjects) noexcept
+        {
+            ownProject.store (projectKey, std::memory_order_relaxed);
+            showAll.store (showAllProjects, std::memory_order_relaxed);
+        }
+
+        /** True while at least one relay of ours is in an offline render. */
+        bool isAnyRendering() const noexcept     { return anyRendering.load (std::memory_order_relaxed); }
+
     private:
         void run() override;
         void processSlot (int index, juce::int64 nowMs, const SpectrumAverageConfig&, bool& listChanged);
@@ -60,8 +71,14 @@ namespace am
             std::shared_ptr<SourceAnalyzer> analyzer;
             double silenceFilledUntilMs = 0.0;   // 0 = relay is delivering audio
             juce::String instanceId, label;
-            bool alive = false, receiving = false;
+            bool alive = false, receiving = false, rendering = false;
+
+            SlotMeta meta;
+            juce::uint32 metaGeneration = 0;
+            bool haveMeta = false, metaChanged = false;
         };
+
+        bool belongsToOurProject (const SlotMeta&) const noexcept;
 
         struct VirtualTracker
         {
@@ -90,6 +107,11 @@ namespace am
         std::atomic<bool> resetAllRequested { false }, averageResetAllRequested { false };
         std::atomic<double> averageWindow { 0.0 };
         std::atomic<bool> averageFrozen { false };
+
+        std::atomic<juce::uint64> ownProject { 0 };
+        std::atomic<bool> showAll { false }, anyRendering { false };
+        bool renderingThisTick = false;
+        const juce::uint32 leaseId = (juce::uint32) juce::Random::getSystemRandom().nextInt (0x7ffffffe) + 1u;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AnalysisEngine)
     };

@@ -148,7 +148,12 @@ MonitorEditor::MonitorEditor (MonitorProcessor& p)
     };
     addAndMakeVisible (liveButton);
 
-    linkToggle.setTooltip ("All waveform and loudness plots show the same time window and zoom");
+    syncToggle.setTooltip ("REAPER renders tracks ahead of playback. When on, every view shows the audio you are "
+                           "hearing right now instead of what was just rendered (needs REAPER, transport playing).");
+    syncToggle.onClick = [this] { monitor.getSettings().syncToPlayback = syncToggle.getToggleState(); };
+    addAndMakeVisible (syncToggle);
+
+    linkToggle.setTooltip ("Link zoom & position: all waveform, loudness and spectrogram plots show the same time window and zoom");
     linkToggle.onClick = [this] { setLinked (linkToggle.getToggleState()); };
     addAndMakeVisible (linkToggle);
 
@@ -194,13 +199,18 @@ MonitorEditor::MonitorEditor (MonitorProcessor& p)
         layoutDirty = true;
     };
     sidebar.onNewVirtual = [this] { openVirtualPanel ({}, {}); };
+    sidebar.onShowOtherProjects = [this] (bool all)
+    {
+        monitor.getSettings().showAllProjects = all;
+        monitor.applyProjectScope();
+    };
     sidebar.onRowMenu = [this] (const juce::String& id, bool isVirtual) { showSourceMenu (id, isVirtual); };
     addChildComponent (sidebar);
 
     updateControlsFromSettings();
 
     setResizable (true, true);
-    setResizeLimits (1060, 460, 4000, 3000);
+    setResizeLimits (1140, 480, 4000, 3000);
     setSize (monitor.getSettings().editorWidth, monitor.getSettings().editorHeight);
 
     startTimerHz (30);
@@ -238,6 +248,9 @@ void MonitorEditor::updateControlsFromSettings()
     resetOnPlayToggle.setToggleState (monitor.getResetOnPlay(), juce::dontSendNotification);
     sidebarButton.setToggleState (s.sidebarVisible, juce::dontSendNotification);
     linkToggle.setToggleState (s.linkViews, juce::dontSendNotification);
+    syncToggle.setToggleState (s.syncToPlayback, juce::dontSendNotification);
+    syncToggle.setEnabled (monitor.isInReaper());
+    sidebar.setShowOtherProjects (s.showAllProjects);
     updateLiveButton();
 }
 
@@ -292,6 +305,21 @@ bool MonitorEditor::isShown (const SourceTile& t) const
 //==============================================================================
 void MonitorEditor::timerCallback()
 {
+    // what is being heard right now (REAPER only); tiles map it onto their own timeline
+    const auto play = monitor.getAudiblePosition();
+    const bool syncActive = monitor.getSettings().syncToPlayback && play.valid && play.playing;
+
+    for (auto& t : tiles)
+        t->setPlaybackPosition (syncActive, play.seconds);
+
+    syncToggle.setEnabled (monitor.isInReaper());
+
+    if (const bool rendering = monitor.getEngine().isAnyRendering(); rendering != renderBannerShown)
+    {
+        renderBannerShown = rendering;
+        repaint (topBar);
+    }
+
     syncTiles();
     updateLiveButton();   // a held view returns to live when scrolled past "now"
 }
@@ -521,28 +549,31 @@ void MonitorEditor::paint (juce::Graphics& g)
         g.drawText ("AM MONITOR", bar.removeFromLeft (120), juce::Justification::centredLeft, false);
 
         const int n = (int) tiles.size();
-        g.setColour (theme::textDim);
-        g.setFont (theme::font (12.0f));
-        g.drawText (juce::String (n) + (n == 1 ? " source" : " sources"), bar, juce::Justification::centredRight, false);
+
+        if (renderBannerShown)
+        {
+            g.setColour (theme::warn);
+            g.setFont (theme::font (12.0f, true));
+            g.drawText ("OFFLINE RENDER", bar, juce::Justification::centredRight, false);
+        }
+        else
+        {
+            g.setColour (theme::textDim);
+            g.setFont (theme::font (12.0f));
+            g.drawText (juce::String (n) + (n == 1 ? " source" : " sources"), bar, juce::Justification::centredRight, false);
+        }
     }
 
     {
         g.setColour (theme::gridStrong);
-        g.fillRect (resetZoomButton.getRight() + 10, timeBar.getY() + 7, 1, timeBar.getHeight() - 14);
+        g.fillRect (syncToggle.getRight() + 10, timeBar.getY() + 7, 1, timeBar.getHeight() - 14);
 
         g.setColour (theme::textDim);
         g.setFont (theme::font (10.5f, true));
-        g.drawText ("SPECTRUM", juce::Rectangle<int> (resetZoomButton.getRight() + 20, timeBar.getY(), 70, timeBar.getHeight()),
+        g.drawText ("SPECTRUM", juce::Rectangle<int> (syncToggle.getRight() + 20, timeBar.getY(), 70, timeBar.getHeight()),
                     juce::Justification::centredLeft, false);
 
-        auto hint = timeBar.reduced (12, 0).withTrimmedLeft (tiltBox.getRight() + 16 - timeBar.getX());
 
-        if (hint.getWidth() > 240)
-        {
-            g.setFont (theme::font (11.0f));
-            g.drawText ("wheel: zoom   shift+wheel / drag: scroll   alt+wheel: vertical   double-click: focus",
-                        hint, juce::Justification::centredRight, true);
-        }
     }
 
     const bool anyShown = std::any_of (tiles.begin(), tiles.end(), [this] (auto& t) { return isShown (*t); });
@@ -617,9 +648,11 @@ void MonitorEditor::resized()
     auto tb = timeBar.reduced (12, 5);
     liveButton.setBounds (tb.removeFromLeft (76));
     tb.removeFromLeft (12);
-    linkToggle.setBounds (tb.removeFromLeft (180));
-    tb.removeFromLeft (6);
+    linkToggle.setBounds (tb.removeFromLeft (104));
+    tb.removeFromLeft (4);
     resetZoomButton.setBounds (tb.removeFromLeft (92));
+    tb.removeFromLeft (8);
+    syncToggle.setBounds (tb.removeFromLeft (142));
 
     tb.removeFromLeft (86);   // separator + "SPECTRUM" caption
     averageBox.setBounds (tb.removeFromLeft (150));

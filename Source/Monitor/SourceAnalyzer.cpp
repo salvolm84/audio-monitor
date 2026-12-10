@@ -201,6 +201,12 @@ void SourceAnalyzer::setVirtualInfo (const juce::String& description)
     virtualDescription = description;
 }
 
+void SourceAnalyzer::setRendering (bool isRendering) noexcept
+{
+    const juce::SpinLock::ScopedLockType sl (lock);
+    rendering = isRendering;
+}
+
 void SourceAnalyzer::setLiveness (bool isAlive, bool isReceiving) noexcept
 {
     const juce::SpinLock::ScopedLockType sl (lock);
@@ -209,7 +215,8 @@ void SourceAnalyzer::setLiveness (bool isAlive, bool isReceiving) noexcept
 }
 
 //==============================================================================
-void SourceAnalyzer::process (const float* const* channels, int numInputChannels, int numSamples) noexcept
+void SourceAnalyzer::process (const float* const* channels, int numInputChannels, int numSamples,
+                              const std::vector<TimelineSegment>* segments) noexcept
 {
     if (sampleRate <= 0.0 || numSamples <= 0 || numInputChannels <= 0)
         return;
@@ -264,6 +271,32 @@ void SourceAnalyzer::process (const float* const* channels, int numInputChannels
 
             level1.push (l, r);
             level2.push (l, r);
+        }
+
+        if (segments != nullptr)
+        {
+            for (const auto& seg : *segments)
+            {
+                if (! seg.hasTimeline || seg.length <= 0)
+                    continue;
+
+                const auto sample = totalSamples + seg.offset;
+
+                if (anchorCount > 0)
+                {
+                    auto& last = anchors[(size_t) ((anchorWrite - 1 + kAnchors) % kAnchors)];
+
+                    if (last.sample + last.length == sample && last.timeline + last.length == seg.timeline)
+                    {
+                        last.length += seg.length;   // contiguous: extend
+                        continue;
+                    }
+                }
+
+                anchors[(size_t) anchorWrite] = { sample, seg.timeline, seg.length };
+                anchorWrite = (anchorWrite + 1) % kAnchors;
+                anchorCount = juce::jmin (anchorCount + 1, kAnchors);
+            }
         }
 
         totalSamples += numSamples;
@@ -377,6 +410,12 @@ void SourceAnalyzer::update (juce::int64 nowMs, const SpectrumAverageConfig& con
 
         momentary = loudness.getMomentary();
         shortTerm = loudness.getShortTerm();
+
+        levelFrames[(size_t) levelWrite] = { totalSamples, { peakDb[0], peakDb[1] }, { rmsDb[0], rmsDb[1] },
+                                             momentary, shortTerm, truePeakDb, correlation };
+        levelWrite = (levelWrite + 1) % kLevelFrames;
+        levelCount = juce::jmin (levelCount + 1, kLevelFrames);
+
         maxMomentary = loudness.getMaxMomentary();
         maxShortTerm = loudness.getMaxShortTerm();
         integrated = newIntegrated;
@@ -445,7 +484,8 @@ void SourceAnalyzer::computeSpectrum (float dt)
         {
             const juce::SpinLock::ScopedLockType sl (lock);
             constexpr int recentMask = kRecentSize - 1;
-            int idx = (recentPos - n + kRecentSize) & recentMask;
+            const int delay = juce::jmin (displayDelay.load (std::memory_order_relaxed), kRecentSize - n);
+            int idx = (recentPos - delay - n + 2 * kRecentSize) & recentMask;
 
             for (int i = 0; i < n; ++i)
             {
@@ -549,7 +589,25 @@ void SourceAnalyzer::computeAverageFrame()
 }
 
 //==============================================================================
-void SourceAnalyzer::getSnapshot (SourceSnapshot& s, juce::uint32 parts) const
+juce::int64 SourceAnalyzer::sampleForTimeline (juce::int64 timeline) const
+{
+    const juce::SpinLock::ScopedLockType sl (lock);
+
+    for (int i = 0; i < anchorCount; ++i)
+    {
+        const auto& a = anchors[(size_t) ((anchorWrite - 1 - i + 2 * kAnchors) % kAnchors)];
+
+        if (timeline >= a.timeline && timeline <= a.timeline + a.length)
+            return a.sample + (timeline - a.timeline);
+
+        if (i == 0 && timeline > a.timeline + a.length)
+            return a.sample + a.length;   // audible point is past the newest data: show the newest
+    }
+
+    return -1;
+}
+
+void SourceAnalyzer::getSnapshot (SourceSnapshot& s, juce::uint32 parts, juce::int64 atSample) const
 {
     const juce::SpinLock::ScopedLockType sl (lock);
 
@@ -558,6 +616,10 @@ void SourceAnalyzer::getSnapshot (SourceSnapshot& s, juce::uint32 parts) const
     s.instanceId = meta.instanceId;
     s.isVirtual = isVirtual;
     s.virtualDescription = virtualDescription;
+    s.location = meta.location;
+    s.trackGuid = meta.trackGuid;
+    s.fxIndex = meta.fxIndex;
+    s.rendering = rendering;
     s.colour = theme::readable (meta.colourArgb != 0 ? juce::Colour (meta.colourArgb).withAlpha (1.0f)
                                                      : theme::paletteColour (slotIndex));
     s.sampleRate = sampleRate;
@@ -587,6 +649,30 @@ void SourceAnalyzer::getSnapshot (SourceSnapshot& s, juce::uint32 parts) const
     s.maxShortTerm = maxShortTerm;
     s.loudnessSeconds = sampleRate > 0.0 ? (double) integratedSamples / sampleRate : 0.0;
 
+    // playback sync: meter state at the requested (audible) sample
+    if (atSample >= 0 && atSample < totalSamples)
+    {
+        for (int i = 0; i < levelCount; ++i)
+        {
+            const auto& f = levelFrames[(size_t) ((levelWrite - 1 - i + 2 * kLevelFrames) % kLevelFrames)];
+
+            if (f.sample <= atSample)
+            {
+                for (int c = 0; c < 2; ++c)
+                {
+                    s.peakDb[c] = f.peak[c];
+                    s.rmsDb[c] = f.rms[c];
+                }
+
+                s.momentary = f.momentary;
+                s.shortTerm = f.shortTerm;
+                s.truePeakDb = f.truePeak;
+                s.correlation = f.correlation;
+                break;
+            }
+        }
+    }
+
     if ((parts & SourceSnapshot::spectrum) != 0)
     {
         s.spectrumDb = spectrumDb;
@@ -609,7 +695,8 @@ void SourceAnalyzer::getSnapshot (SourceSnapshot& s, juce::uint32 parts) const
         s.scopeL.resize (kScopeSize);
         s.scopeR.resize (kScopeSize);
         constexpr int recentMask = kRecentSize - 1;
-        int idx = (recentPos - kScopeSize + kRecentSize) & recentMask;
+        const auto delay = atSample >= 0 ? (int) juce::jlimit<juce::int64> (0, kRecentSize - kScopeSize, totalSamples - atSample) : 0;
+        int idx = (recentPos - delay - kScopeSize + 2 * kRecentSize) & recentMask;
 
         for (int i = 0; i < kScopeSize; ++i)
         {

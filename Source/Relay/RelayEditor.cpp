@@ -70,9 +70,9 @@ void RelayEditor::paint (juce::Graphics& g)
     }
     else if (relay.isConnected())
     {
-        status = "Connected  -  slot " + juce::String (relay.getSlotIndex() + 1)
+        status = (relay.isRendering() ? "Offline render  -  slot " : "Connected  -  slot ") + juce::String (relay.getSlotIndex() + 1)
                + "  -  " + (relay.getPublishedChannels() == 1 ? "mono" : "stereo");
-        statusColour = theme::good;
+        statusColour = relay.isRendering() ? theme::warn : theme::good;
     }
     else
     {
@@ -101,7 +101,14 @@ void RelayEditor::paint (juce::Graphics& g)
     g.fillRoundedRectangle (chip.withWidth (5.0f), 2.0f);
     g.setColour (theme::text);
     g.setFont (theme::font (14.0f, true));
-    g.drawText (relay.getEffectiveLabel(), chip.withTrimmedLeft (14.0f), juce::Justification::centredLeft, true);
+    g.drawText (relay.getEffectiveLabel(), chip.withTrimmedLeft (14.0f).withTrimmedRight (8.0f), juce::Justification::centredLeft, true);
+
+    if (const auto where = relay.getLocation(); where.isNotEmpty())
+    {
+        g.setColour (theme::textDim);
+        g.setFont (theme::font (11.5f));
+        g.drawText (where, chip.withTrimmedRight (10.0f), juce::Justification::centredRight, true);
+    }
 
     // activity meter (-60..0 dBFS)
     auto meter = meterArea.toFloat();

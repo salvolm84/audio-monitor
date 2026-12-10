@@ -174,7 +174,16 @@ void SourceTile::refresh (bool visible)
         else if (view == ViewMode::scope) parts = SourceSnapshot::scope;
     }
 
-    analyzer->getSnapshot (snap, parts);
+    // playback sync: find the sample being heard on this source's own timeline
+    juce::int64 target = -1;
+
+    if (playbackActive && snap.sampleRate > 0.0)
+        target = analyzer->sampleForTimeline ((juce::int64) std::llround (playbackSeconds * snap.sampleRate));
+
+    synced = target >= 0;
+    analyzer->setDisplayDelay (synced ? (int) juce::jlimit<juce::int64> (0, SourceAnalyzer::kRecentSize, snap.newestSample - target) : 0);
+    analyzer->getSnapshot (snap, parts, target);
+    liveEnd = synced ? juce::jmin (target, snap.newestSample) : snap.newestSample;
 
     if (displayName.isEmpty())
         displayName = snap.label;
@@ -198,14 +207,14 @@ bool SourceTile::isTimeBasedView() const
 double SourceTile::getEndSample (const TimeView& v)
 {
     if (! v.held)
-        return (double) snap.newestSample;
+        return (double) liveEnd;
 
     // Anchor the hold once on this source's own timeline; afterwards only the user's
     // scrolling moves it, so a held view is perfectly still.
     if (anchorHoldId != v.holdId)
     {
         anchorHoldId = v.holdId;
-        anchorSample = (double) snap.newestSample - (TimeView::nowMs() - v.holdEndMs) * snap.sampleRate / 1000.0;
+        anchorSample = (double) liveEnd - (TimeView::nowMs() - v.holdEndMs) * snap.sampleRate / 1000.0;
         anchorHoldEndMs = v.holdEndMs;
     }
 
@@ -345,6 +354,7 @@ void SourceTile::drawHeader (juce::Graphics& g, juce::Rectangle<int> r)
     juce::Colour statusColour;
 
     if (! snap.alive)          { status = "offline"; statusColour = theme::bad; }
+    else if (snap.rendering)   { status = "render";  statusColour = theme::warn; }
     else if (! snap.receiving) { status = "idle";    statusColour = theme::textDim; }
     else                       { status = "live";    statusColour = theme::good; }
 
@@ -405,6 +415,12 @@ void SourceTile::drawHeader (juce::Graphics& g, juce::Rectangle<int> r)
         g.setFont (theme::font (11.0f));
         g.setColour (theme::textDim);
         g.drawText ("= " + snap.virtualDescription, rest, juce::Justification::centredLeft, true);
+    }
+    else if (! snap.isVirtual && snap.location.isNotEmpty() && rest.getWidth() > 50)
+    {
+        g.setFont (theme::font (11.0f));
+        g.setColour (theme::textDim);
+        g.drawText (snap.location, rest, juce::Justification::centredLeft, true);
     }
 }
 
@@ -1335,6 +1351,14 @@ void SourceTile::showContextMenu()
 
     menu.addItem (100, "Reset loudness, true-peak, clips and average");
 
+    if (! snap.isVirtual && monitor.isInReaper() && snap.trackGuid.isNotEmpty())
+    {
+        menu.addSeparator();
+        menu.addItem (400, "Select track in REAPER");
+        menu.addItem (401, "Open this relay's FX window", snap.fxIndex >= 0);
+        menu.addItem (402, "Open track FX chain");
+    }
+
     if (snap.isVirtual)
     {
         menu.addSeparator();
@@ -1378,6 +1402,12 @@ void SourceTile::showContextMenu()
             safe->onDeleteVirtual (id);
         else if (result == 302 && safe->onNewVirtual != nullptr)
             safe->onNewVirtual (id);
+        else if (result == 400)
+            safe->monitor.selectTrack (safe->snap.trackGuid);
+        else if (result == 401)
+            safe->monitor.showRelayFx (safe->snap.trackGuid, safe->snap.fxIndex);
+        else if (result == 402)
+            safe->monitor.showTrackFxChain (safe->snap.trackGuid);
 
         if (result >= 300)
             return;   // the tile may be gone

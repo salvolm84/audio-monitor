@@ -2,6 +2,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Shared/SharedBus.h"
+#include "Shared/ReaperHost.h"
 
 /** AM Relay: a transparent insert that publishes the audio passing through it
     to the shared bus, so AM Monitor can analyse it. It never modifies audio.
@@ -40,6 +41,8 @@ public:
 
     void updateTrackProperties (const TrackProperties&) override;
 
+    juce::VST3ClientExtensions* getVST3ClientExtensions() override   { return &reaper; }
+
     //==============================================================================
     // Editor API (message thread)
     juce::String getCustomLabel() const;
@@ -48,6 +51,8 @@ public:
     juce::String getEffectiveLabel() const;
     juce::Colour getEffectiveColour() const;
     juce::String getInstanceId() const;
+    juce::String getLocation() const;   // "Track 3 · FX 2" inside REAPER, empty elsewhere
+    bool isRendering() const noexcept   { return rendering.load(); }
 
     bool isConnected() const noexcept              { return writer.isConnected(); }
     bool isBusAvailable() const noexcept           { return writer.isBusAvailable(); }
@@ -62,8 +67,21 @@ private:
     void timerCallback() override;
     am::SlotMeta buildMeta() const;
     void syncBus();
+    void refreshHostLocation();
+    int findOwnFxIndex();
 
     am::BusWriter writer;
+    am::ReaperHost reaper;
+
+    // Hidden, non-automatable parameter holding a random value: lets the relay find
+    // its own slot in REAPER's FX chain (TrackFX_GetParamNormalized).
+    juce::AudioParameterFloat* instanceTag = nullptr;
+
+    juce::String location, trackGuid;
+    int fxIndex = -1;
+    juce::uint64 projectKey = 0;
+    int locationCountdown = 0;
+    std::atomic<bool> rendering { false };
 
     mutable juce::CriticalSection metaLock;
     juce::String instanceId, customLabel, trackName;

@@ -8,6 +8,13 @@ RelayProcessor::RelayProcessor()
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       instanceId (juce::Uuid().toDashedString())
 {
+    auto tag = std::make_unique<juce::AudioParameterFloat> (
+        juce::ParameterID { "instancetag", 1 }, "Instance tag (internal)",
+        juce::NormalisableRange<float> (0.0f, 1.0f), juce::Random::getSystemRandom().nextFloat(),
+        juce::AudioParameterFloatAttributes().withAutomatable (false));
+    instanceTag = tag.get();
+    addParameter (tag.release());
+
     syncBus();
     startTimerHz (4);
 }
@@ -50,6 +57,10 @@ void RelayProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
     if (numIn <= 0 || numSamples <= 0)
         return;
 
+    // offline render: the writer waits for the monitor instead of overrunning its ring
+    rendering = isNonRealtime();
+    writer.setNonRealtime (rendering.load());
+
     // where this block sits on the project timeline (lets the monitor align / mix relays)
     juce::int64 timeline = 0;
     juce::uint32 flags = 0;
@@ -85,7 +96,117 @@ void RelayProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
 //==============================================================================
 am::SlotMeta RelayProcessor::buildMeta() const
 {
-    return { getEffectiveLabel(), getInstanceId(), getEffectiveColour().getARGB() };
+    auto meta = am::SlotMeta::make (getEffectiveLabel(), getInstanceId(), getEffectiveColour().getARGB());
+
+    const juce::ScopedLock sl (metaLock);
+    meta.location = location;
+    meta.trackGuid = trackGuid;
+    meta.fxIndex = fxIndex;
+    meta.processId = am::currentProcessId();
+    meta.projectKey = projectKey;
+    return meta;
+}
+
+int RelayProcessor::findOwnFxIndex()
+{
+    auto* track = reaper.getTrack();
+
+    if (track == nullptr || reaper.trackFxGetCount == nullptr || reaper.trackFxGetParamNormalized == nullptr
+         || reaper.trackFxGetNumParams == nullptr || reaper.trackFxGetParamName == nullptr)
+        return -1;
+
+    const float tag = instanceTag->get();
+
+    const auto matches = [&] (int fx)
+    {
+        char name[256] = {};
+
+        for (int p = 0; p < reaper.trackFxGetNumParams (track, fx); ++p)
+            if (reaper.trackFxGetParamName (track, fx, p, name, (int) sizeof (name))
+                 && juce::String (name).startsWith ("Instance tag")
+                 && std::abs (reaper.trackFxGetParamNormalized (track, fx, p) - (double) tag) < 1.0e-6)
+                return true;
+
+        return false;
+    };
+
+    int found = -1, count = 0;
+
+    for (int fx = 0; fx < reaper.trackFxGetCount (track); ++fx)
+        if (matches (fx)) { found = fx; ++count; }
+
+    if (reaper.trackFxGetRecCount != nullptr)
+        for (int fx = 0; fx < reaper.trackFxGetRecCount (track); ++fx)
+            if (matches (0x1000000 + fx)) { found = 0x1000000 + fx; ++count; }
+
+    if (count > 1)
+    {
+        // a duplicated FX carries the same tag: pick a new one and look again next time
+        instanceTag->setValueNotifyingHost (juce::Random::getSystemRandom().nextFloat());
+        return -1;
+    }
+
+    return found;
+}
+
+void RelayProcessor::refreshHostLocation()
+{
+    if (! reaper.isAvailable())
+        return;
+
+    auto* track = reaper.getTrack();
+    juce::String newLocation;
+    const int newFx = findOwnFxIndex();
+
+    if (track != nullptr && reaper.getMediaTrackInfoValue != nullptr)
+    {
+        const auto dot = juce::String::fromUTF8 (" \xc2\xb7 ");
+        const int number = (int) reaper.getMediaTrackInfoValue (track, "IP_TRACKNUMBER");
+        newLocation = number < 0 ? juce::String ("Master") : "Track " + juce::String (number);
+
+        if (reaper.getTake() != nullptr)
+            newLocation << dot << "Take FX";
+        else if (newFx >= 0x1000000)
+            newLocation << dot << "Input FX " << (newFx - 0x1000000 + 1);
+        else if (newFx >= 0)
+            newLocation << dot << "FX " << (newFx + 1);
+    }
+
+    const auto newGuid = reaper.getTrackGuid (track);
+    const auto newProject = (juce::uint64) (juce::pointer_sized_uint) reaper.getProject();
+
+    // track name from the API too (covers hosts / cases where updateTrackProperties isn't called)
+    const auto apiName = reaper.getTrackName (track);
+
+    bool changed = false;
+
+    {
+        const juce::ScopedLock sl (metaLock);
+
+        if (newLocation != location || newGuid != trackGuid || newFx != fxIndex || newProject != projectKey)
+        {
+            location = newLocation;
+            trackGuid = newGuid;
+            fxIndex = newFx;
+            projectKey = newProject;
+            changed = true;
+        }
+
+        if (apiName.isNotEmpty() && apiName != trackName)
+        {
+            trackName = apiName;
+            changed = true;
+        }
+    }
+
+    if (changed)
+        metaDirty = true;
+}
+
+juce::String RelayProcessor::getLocation() const
+{
+    const juce::ScopedLock sl (metaLock);
+    return location;
 }
 
 void RelayProcessor::syncBus()
@@ -106,6 +227,13 @@ void RelayProcessor::syncBus()
 
 void RelayProcessor::timerCallback()
 {
+    // FX order / track numbers can change at any time: re-check about once a second
+    if (--locationCountdown <= 0)
+    {
+        locationCountdown = 4;
+        refreshHostLocation();
+    }
+
     syncBus();
 }
 

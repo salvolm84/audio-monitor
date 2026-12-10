@@ -1,5 +1,7 @@
 #include "SharedBus.h"
 
+#include <thread>
+
 namespace am
 {
 using namespace bus;
@@ -37,14 +39,19 @@ void writeSlotMeta (SlotHeader& h, const SlotMeta& meta) noexcept
 
     storeText (h.label, meta.label);
     storeText (h.instanceId, meta.instanceId);
+    storeText (h.location, meta.location);
+    storeText (h.trackGuid, meta.trackGuid);
     h.colourArgb.store (meta.colourArgb, std::memory_order_relaxed);
+    h.fxIndex.store (meta.fxIndex, std::memory_order_relaxed);
+    h.processId.store (meta.processId, std::memory_order_relaxed);
+    h.projectKey.store (meta.projectKey, std::memory_order_relaxed);
 
     h.metaSeq.store (seq + 2, std::memory_order_release);
 }
 
 bool readSlotMeta (const SlotHeader& h, SlotMeta& meta)
 {
-    char label[AtomicText::kBytes], id[AtomicText::kBytes];
+    char label[AtomicText::kBytes], id[AtomicText::kBytes], location[AtomicText::kBytes], guid[AtomicText::kBytes];
 
     for (int attempt = 0; attempt < 8; ++attempt)
     {
@@ -55,7 +62,12 @@ bool readSlotMeta (const SlotHeader& h, SlotMeta& meta)
 
         h.label.load (label);
         h.instanceId.load (id);
+        h.location.load (location);
+        h.trackGuid.load (guid);
         const auto colour = h.colourArgb.load (std::memory_order_relaxed);
+        const auto fx = h.fxIndex.load (std::memory_order_relaxed);
+        const auto pid = h.processId.load (std::memory_order_relaxed);
+        const auto project = h.projectKey.load (std::memory_order_relaxed);
 
         std::atomic_thread_fence (std::memory_order_acquire);
 
@@ -64,6 +76,11 @@ bool readSlotMeta (const SlotHeader& h, SlotMeta& meta)
             meta.label = juce::String::fromUTF8 (label);
             meta.instanceId = juce::String::fromUTF8 (id);
             meta.colourArgb = colour;
+            meta.location = juce::String::fromUTF8 (location);
+            meta.trackGuid = juce::String::fromUTF8 (guid);
+            meta.fxIndex = fx;
+            meta.processId = pid;
+            meta.projectKey = project;
             return true;
         }
     }
@@ -115,6 +132,8 @@ bool BusWriter::connect (const SlotMeta& meta)
         slot.blockCount.store (0, std::memory_order_relaxed);
         h.sampleRate.store (sampleRate.load(), std::memory_order_relaxed);
         h.numChannels.store (numChannels.load(), std::memory_order_relaxed);
+        h.statusFlags.store (nonRealtime.load() ? statusNonRealtime : 0u, std::memory_order_relaxed);
+        h.readerPos.store (0, std::memory_order_relaxed);
 
         // clears stale audio and pre-faults the pages so the audio thread doesn't take page faults
         std::memset (slot.ring, 0, sizeof (slot.ring));
@@ -211,6 +230,15 @@ void BusWriter::setFormat (double newSampleRate, int newNumChannels) noexcept
     }
 }
 
+void BusWriter::setNonRealtime (bool shouldBeNonRealtime) noexcept
+{
+    if (nonRealtime.exchange (shouldBeNonRealtime) == shouldBeNonRealtime)
+        return;
+
+    if (const int idx = slotIndex.load(); idx >= 0 && bus->isValid())
+        bus->getSlot (idx)->header.statusFlags.store (shouldBeNonRealtime ? statusNonRealtime : 0u, std::memory_order_relaxed);
+}
+
 void BusWriter::write (const float* const* channels, int numInputChannels, int numSamples,
                        int64_t timelineSamples, uint32_t flags) noexcept
 {
@@ -228,6 +256,21 @@ void BusWriter::write (const float* const* channels, int numInputChannels, int n
 
     const int nch = juce::jmin (numInputChannels, kMaxChannels);
     auto pos = h.writePos.load (std::memory_order_relaxed);
+
+    // Offline render runs faster than real time: wait for the monitor rather than lapping it.
+    // (Only when a monitor holds the lease; never in real time.)
+    if (nonRealtime.load (std::memory_order_relaxed))
+    {
+        constexpr uint64_t margin = 4096;
+        const auto deadline = SharedBus::nowMs() + 3000;
+
+        while (SharedBus::nowMs() - h.readerHeartbeatMs.load (std::memory_order_relaxed) < kReaderLeaseTimeoutMs
+               && pos + (uint64_t) numSamples > h.readerPos.load (std::memory_order_acquire) + (uint64_t) kRingFrames - margin
+               && SharedBus::nowMs() < deadline)
+        {
+            std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        }
+    }
     int offset = 0;
 
     if (numSamples > kRingFrames)
@@ -267,6 +310,29 @@ void BusWriter::write (const float* const* channels, int numInputChannels, int n
     const auto now = SharedBus::nowMs();
     h.lastAudioMs.store (now, std::memory_order_relaxed);
     h.heartbeatMs.store (now, std::memory_order_relaxed);
+}
+
+//==============================================================================
+juce::uint32 currentProcessId() noexcept
+{
+    return (juce::uint32) processIdOfThisProcess();
+}
+
+void updateReaderLease (SlotHeader& h, uint32_t leaseId, uint64_t readPos, int64_t nowMs) noexcept
+{
+    auto lease = h.readerLease.load (std::memory_order_relaxed);
+
+    if (lease != leaseId)
+    {
+        if (nowMs - h.readerHeartbeatMs.load (std::memory_order_relaxed) < kReaderLeaseTimeoutMs)
+            return;   // another monitor holds it
+
+        if (! h.readerLease.compare_exchange_strong (lease, leaseId))
+            return;
+    }
+
+    h.readerPos.store (readPos, std::memory_order_release);
+    h.readerHeartbeatMs.store (nowMs, std::memory_order_relaxed);
 }
 
 //==============================================================================

@@ -19,7 +19,7 @@
 */
 namespace am::bus
 {
-    constexpr uint32_t kLayoutVersion = 2;   // v2: per-block timeline records
+    constexpr uint32_t kLayoutVersion = 3;   // v3: project identity, location, render throttling
 
     constexpr int      kMaxSlots    = 64;
     constexpr int      kMaxChannels = 2;
@@ -33,10 +33,17 @@ namespace am::bus
     constexpr int64_t kReclaimTimeoutMs = 10000;      // slot may be reused by a new relay
 
    #if defined (_WIN32)
-    constexpr const char* kRegionName = "Local\\SLM_AudioMonitorBus_v2";
+    constexpr const char* kRegionName = "Local\\SLM_AudioMonitorBus_v3";
    #else
-    constexpr const char* kRegionName = "/slm_ambus_v2";   // macOS limits this to 31 chars
+    constexpr const char* kRegionName = "/slm_ambus_v3";   // macOS limits this to 31 chars
    #endif
+
+    enum SlotStatus : uint32_t
+    {
+        statusNonRealtime = 1u << 0    // host is rendering offline (faster than real time)
+    };
+
+    constexpr int64_t kReaderLeaseTimeoutMs = 1000;     // monitor stops throttling renders after this
 
     enum SlotState : uint32_t
     {
@@ -94,6 +101,21 @@ namespace am::bus
         std::atomic<uint32_t> metaSeq;       // seqlock: odd while label/id are being written
         AtomicText            label;
         AtomicText            instanceId;
+
+        // identity / location (also guarded by metaSeq)
+        AtomicText            location;      // e.g. "Track 3 · FX 2"
+        AtomicText            trackGuid;     // REAPER track GUID "{...}" (empty outside REAPER)
+        std::atomic<int32_t>  fxIndex;       // REAPER FX index (+0x1000000 for input FX), -1 unknown
+        std::atomic<uint32_t> processId;     // host process of the relay
+        std::atomic<uint64_t> projectKey;    // host project pointer, 0 if unknown
+
+        std::atomic<uint32_t> statusFlags;   // SlotStatus
+
+        // Offline render: one monitor holds a lease and publishes how far it has read, so
+        // the relay can wait instead of overwriting audio that hasn't been analysed yet.
+        std::atomic<uint32_t> readerLease;
+        std::atomic<int64_t>  readerHeartbeatMs;
+        std::atomic<uint64_t> readerPos;
     };
 
     enum BlockFlags : uint32_t

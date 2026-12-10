@@ -24,6 +24,9 @@ namespace am
         juce::String label, instanceId;
         bool isVirtual = false;
         juce::String virtualDescription;    // e.g. "Kick + Bass" for a virtual track
+        juce::String location, trackGuid;   // REAPER location ("Track 3 · FX 2") and track GUID
+        int fxIndex = -1;
+        bool rendering = false;             // relay is in an offline render
         juce::Colour colour;
         double sampleRate = 0.0;
         int numChannels = 0;
@@ -104,7 +107,10 @@ namespace am
         void setMeta (const SlotMeta&);
         void setVirtualInfo (const juce::String& description);
         void setLiveness (bool alive, bool receiving) noexcept;
-        void process (const float* const* channels, int numChannels, int numSamples) noexcept;
+        void setRendering (bool) noexcept;
+        /** segments (optional) place the chunk on the host timeline, for playback sync. */
+        void process (const float* const* channels, int numChannels, int numSamples,
+                      const std::vector<TimelineSegment>* segments = nullptr) noexcept;
         void update (juce::int64 nowMs, const SpectrumAverageConfig& = {});
         double getSampleRate() const noexcept       { return sampleRate; }
 
@@ -112,7 +118,14 @@ namespace am
         /** Resets loudness, true-peak, clips and the average spectrum. */
         void requestReset() noexcept                { resetRequested = true; }
         void requestAverageReset() noexcept         { averageResetRequested = true; }
-        void getSnapshot (SourceSnapshot&, juce::uint32 parts) const;
+        /** atSample >= 0: meters / scope show the state at that sample (playback sync). */
+        void getSnapshot (SourceSnapshot&, juce::uint32 parts, juce::int64 atSample = -1) const;
+
+        /** Sample index on this analyser's timeline for a host timeline position, or -1. */
+        juce::int64 sampleForTimeline (juce::int64 timelineSamples) const;
+
+        /** How far behind the newest sample the live spectrum is computed (playback sync). */
+        void setDisplayDelay (int samples) noexcept  { displayDelay.store (juce::jmax (0, samples), std::memory_order_relaxed); }
 
         /** Min/max per column for columns [startSample + i * samplesPerColumn, +samplesPerColumn). */
         void getWaveColumns (double startSample, double samplesPerColumn, int numColumns, std::vector<WaveColumn>& out) const;
@@ -150,6 +163,7 @@ namespace am
         int numChannels = 0;
 
         std::atomic<bool> resetRequested { false }, averageResetRequested { false };
+        std::atomic<int> displayDelay { 0 };
 
         // --- engine-thread private state ---
         dsp::LoudnessMeter loudness;
@@ -180,7 +194,7 @@ namespace am
         mutable juce::SpinLock lock;
 
         SlotMeta meta;
-        bool alive = false, receiving = false;
+        bool alive = false, receiving = false, rendering = false;
         bool isVirtual = false;
         juce::String virtualDescription;
 
@@ -206,6 +220,22 @@ namespace am
         std::vector<float> histM, histS;                   // kHistoryLength rings
         juce::int64 histTotal = 0;                         // loudness blocks pushed
         int blockLength = 0;                               // samples per loudness block
+
+        // host timeline anchors: sample range of this analyser <-> project timeline
+        struct TimelineAnchor { juce::int64 sample, timeline, length; };
+        static constexpr int kAnchors = 512;
+        std::vector<TimelineAnchor> anchors = std::vector<TimelineAnchor> (kAnchors);
+        int anchorCount = 0, anchorWrite = 0;
+
+        // recent meter states, so meters can show what is being heard (playback sync)
+        struct LevelFrame
+        {
+            juce::int64 sample;
+            float peak[2], rms[2], momentary, shortTerm, truePeak, correlation;
+        };
+        static constexpr int kLevelFrames = 256;
+        std::vector<LevelFrame> levelFrames = std::vector<LevelFrame> (kLevelFrames);
+        int levelCount = 0, levelWrite = 0;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SourceAnalyzer)
     };
