@@ -1,0 +1,94 @@
+#pragma once
+
+#include "MonitorProcessor.h"
+
+namespace am
+{
+    /** One relay in the monitor grid: header (label / status) + the selected view.
+
+        Waveform and loudness plots are zoomable / scrollable:
+          wheel                 zoom time around the cursor
+          shift+wheel, h-swipe  scroll time (scrolling back holds the view)
+          alt/cmd+wheel         zoom vertically
+          pinch                 zoom time
+          drag                  scroll time (and the LUFS range vertically)
+    */
+    class SourceTile final : public juce::Component
+    {
+    public:
+        SourceTile (MonitorProcessor&, std::shared_ptr<SourceAnalyzer>);
+
+        const std::shared_ptr<SourceAnalyzer>& getAnalyzer() const noexcept  { return analyzer; }
+        const SourceSnapshot& getSnapshot() const noexcept                   { return snap; }
+
+        /** Pulls a fresh snapshot (only the cheap scalars when not visible). */
+        void refresh (bool visible);
+
+        void setDisplayName (const juce::String& name)   { displayName = name; }
+        const juce::String& getDisplayName() const       { return displayName; }
+        void setFocused (bool f)                         { focused = f; }
+        ViewMode getEffectiveView() const;
+
+        /** The view this tile currently follows (shared when linked). */
+        TimeView& getTimeView();
+        TimeView& getLocalTimeView() noexcept            { return localView; }
+
+        std::function<void (SourceTile&)> onToggleFocus;
+        std::function<void()> onTimeViewChanged;
+        std::function<void()> onToggleLink;
+        std::function<void (const juce::String& virtualId)> onEditVirtual, onDeleteVirtual;
+        std::function<void (const juce::String& withSourceId)> onNewVirtual;
+
+        void paint (juce::Graphics&) override;
+        void mouseDown (const juce::MouseEvent&) override;
+        void mouseDrag (const juce::MouseEvent&) override;
+        void mouseUp (const juce::MouseEvent&) override;
+        void mouseDoubleClick (const juce::MouseEvent&) override;
+        void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+        void mouseMagnify (const juce::MouseEvent&, float scaleFactor) override;
+
+    private:
+        bool isTimeBasedView() const;
+        void showContextMenu();
+        void timeViewChanged();
+
+        /** Right edge of the visible window on this source's sample timeline. */
+        double getEndSample (const TimeView&);
+
+        void drawHeader   (juce::Graphics&, juce::Rectangle<int>);
+        void drawMeters   (juce::Graphics&, juce::Rectangle<int>);
+        void drawWaveform (juce::Graphics&, juce::Rectangle<int>);
+        void drawSpectrum (juce::Graphics&, juce::Rectangle<int>);
+        void drawLoudness (juce::Graphics&, juce::Rectangle<int>);
+        void drawScope    (juce::Graphics&, juce::Rectangle<int>);
+
+        void drawCorrelationBar (juce::Graphics&, juce::Rectangle<int>);
+        void drawTimeAxis (juce::Graphics&, juce::Rectangle<float> plot, juce::Rectangle<float> labels, const TimeView&);
+        void drawHoldBadge (juce::Graphics&, juce::Rectangle<float> plot, const TimeView&, const juce::String& extra);
+
+        MonitorProcessor& monitor;
+        std::shared_ptr<SourceAnalyzer> analyzer;
+        SourceSnapshot snap;
+        juce::String displayName;
+        bool focused = false;
+        float scopeGain = 1.0f;
+
+        TimeView localView;
+
+        // per-hold anchor on this source's timeline, so a held view never jitters
+        juce::uint32 anchorHoldId = 0;
+        double anchorSample = 0.0, anchorHoldEndMs = 0.0;
+
+        // plot area of the last paint (for mouse mapping)
+        juce::Rectangle<float> plotArea;
+        juce::Point<float> lastDrag;
+        bool dragging = false;
+
+        std::vector<WaveColumn> columns;
+        std::vector<float> rawL, rawR;
+        std::vector<LoudnessPoint> loudPoints;
+        std::vector<double> spectrumPrefix;
+
+        JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SourceTile)
+    };
+}

@@ -1,0 +1,768 @@
+#include "MonitorEditor.h"
+
+using namespace am;
+
+namespace
+{
+    constexpr float kTilts[]   = { 0.0f, 3.0f, 4.5f };
+    constexpr float kAverages[] = { 0.0f, 1.0f, 3.0f, 10.0f, 30.0f, 60.0f, 180.0f, -1.0f };   // -1 = since reset
+    constexpr float kSmoothings[] = { 0.0f, 1.0f / 12.0f, 1.0f / 6.0f, 1.0f / 3.0f };
+    constexpr float kTargets[] = { -23.0f, -16.0f, -14.0f };
+    constexpr int kTopBarHeight = 44, kTimeBarHeight = 32, kSidebarWidth = 220;
+
+    template <size_t N>
+    int indexOfClosest (const float (&values)[N], float v)
+    {
+        int best = 0;
+
+        for (int i = 1; i < (int) N; ++i)
+            if (std::abs (values[i] - v) < std::abs (values[best] - v))
+                best = i;
+
+        return best;
+    }
+}
+
+MonitorEditor::MonitorEditor (MonitorProcessor& p)
+    : AudioProcessorEditor (p), monitor (p)
+{
+    setLookAndFeel (&lnf);
+
+    // --- top bar ---------------------------------------------------------------
+    sidebarButton.setClickingTogglesState (true);
+    sidebarButton.setTooltip ("Show / hide the sources list");
+    sidebarButton.onClick = [this]
+    {
+        monitor.getSettings().sidebarVisible = sidebarButton.getToggleState();
+        resized();
+    };
+    addAndMakeVisible (sidebarButton);
+
+    for (int m = 0; m < (int) ViewMode::numModes; ++m)
+    {
+        auto* b = viewButtons.add (new juce::TextButton (viewModeName ((ViewMode) m)));
+        b->setClickingTogglesState (true);
+        b->setRadioGroupId (1001);
+        b->setConnectedEdges ((m > 0 ? juce::Button::ConnectedOnLeft : 0)
+                              | (m < (int) ViewMode::numModes - 1 ? juce::Button::ConnectedOnRight : 0));
+        b->onClick = [this, m]
+        {
+            if (viewButtons[m]->getToggleState())
+            {
+                monitor.getSettings().viewMode = (ViewMode) m;
+
+                for (auto& t : tiles)
+                    t->refresh (t->isVisible());
+            }
+        };
+        addAndMakeVisible (b);
+    }
+
+    tiltBox.addItem ("Tilt 0 dB/oct", 1);
+    tiltBox.addItem ("Tilt 3 dB/oct", 2);
+    tiltBox.addItem ("Tilt 4.5 dB/oct", 3);
+    tiltBox.setTooltip ("Spectrum slope compensation (pivot 1 kHz)");
+    tiltBox.onChange = [this] { monitor.getSettings().spectrumTilt = kTilts[juce::jmax (0, tiltBox.getSelectedItemIndex())]; };
+    addAndMakeVisible (tiltBox);
+
+    averageBox.addItem ("Average off", 1);
+    averageBox.addItem ("Average 1 s", 2);
+    averageBox.addItem ("Average 3 s", 3);
+    averageBox.addItem ("Average 10 s", 4);
+    averageBox.addItem ("Average 30 s", 5);
+    averageBox.addItem ("Average 1 min", 6);
+    averageBox.addItem ("Average 3 min", 7);
+    averageBox.addItem ("Average since reset", 8);
+    averageBox.setTooltip ("Long-term average spectrum (tonal profile), drawn over the live spectrum. "
+                           "Silent passages are not counted.");
+    averageBox.onChange = [this]
+    {
+        monitor.getSettings().spectrumAverageSeconds = kAverages[juce::jmax (0, averageBox.getSelectedItemIndex())];
+        monitor.applySpectrumAverage();
+        updateControlsFromSettings();
+    };
+    addAndMakeVisible (averageBox);
+
+    holdAverageButton.setClickingTogglesState (true);
+    holdAverageButton.setTooltip ("Freeze the average spectrum (the live spectrum keeps running)");
+    holdAverageButton.setColour (juce::TextButton::buttonOnColourId, theme::warn.withAlpha (0.85f));
+    holdAverageButton.onClick = [this]
+    {
+        monitor.getSettings().spectrumAverageFrozen = holdAverageButton.getToggleState();
+        monitor.applySpectrumAverage();
+    };
+    addAndMakeVisible (holdAverageButton);
+
+    resetAverageButton.setTooltip ("Restart the average spectrum of all sources");
+    resetAverageButton.onClick = [this] { monitor.getEngine().requestAverageResetAll(); };
+    addAndMakeVisible (resetAverageButton);
+
+    smoothingBox.addItem ("Smooth off", 1);
+    smoothingBox.addItem ("Smooth 1/12 oct", 2);
+    smoothingBox.addItem ("Smooth 1/6 oct", 3);
+    smoothingBox.addItem ("Smooth 1/3 oct", 4);
+    smoothingBox.setTooltip ("Fractional-octave band levels (like an RTA). Live and average curves become directly "
+                             "comparable and pink noise reads flat, so use Tilt 0 with it.");
+    smoothingBox.onChange = [this] { monitor.getSettings().spectrumSmoothing = kSmoothings[juce::jmax (0, smoothingBox.getSelectedItemIndex())]; };
+    addAndMakeVisible (smoothingBox);
+
+    targetBox.addItem ("Target -23 LUFS", 1);
+    targetBox.addItem ("Target -16 LUFS", 2);
+    targetBox.addItem ("Target -14 LUFS", 3);
+    targetBox.setTooltip ("Loudness target used for colouring and reference lines");
+    targetBox.onChange = [this] { monitor.getSettings().loudnessTarget = kTargets[juce::jmax (0, targetBox.getSelectedItemIndex())]; };
+    addAndMakeVisible (targetBox);
+
+    resetButton.setTooltip ("Reset integrated loudness, LRA, true-peak and clip indicators of all sources");
+    resetButton.onClick = [this] { monitor.getEngine().requestResetAll(); };
+    addAndMakeVisible (resetButton);
+
+    resetOnPlayToggle.setTooltip ("Automatically reset loudness when the transport starts");
+    resetOnPlayToggle.onClick = [this] { monitor.setResetOnPlay (resetOnPlayToggle.getToggleState()); };
+    addAndMakeVisible (resetOnPlayToggle);
+
+    // --- time bar ----------------------------------------------------------------
+    liveButton.setTooltip ("Follow incoming audio (live) or freeze the waveform / loudness plots (hold)");
+    liveButton.onClick = [this]
+    {
+        auto& s = monitor.getSettings();
+        const double now = TimeView::nowMs();
+
+        if (s.linkViews)
+        {
+            if (s.sharedView.held) s.sharedView.goLive();
+            else                   s.sharedView.hold (now);
+        }
+        else
+        {
+            const bool anyHeld = std::any_of (tiles.begin(), tiles.end(), [] (auto& t) { return t->getLocalTimeView().held; });
+
+            for (auto& t : tiles)
+            {
+                if (anyHeld) t->getLocalTimeView().goLive();
+                else         t->getLocalTimeView().hold (now);
+            }
+        }
+
+        updateLiveButton();
+    };
+    addAndMakeVisible (liveButton);
+
+    linkToggle.setTooltip ("All waveform and loudness plots show the same time window and zoom");
+    linkToggle.onClick = [this] { setLinked (linkToggle.getToggleState()); };
+    addAndMakeVisible (linkToggle);
+
+    resetZoomButton.setTooltip ("Back to a live 10 s window with default vertical zoom");
+    resetZoomButton.onClick = [this]
+    {
+        auto& s = monitor.getSettings();
+        s.sharedView.resetZoom();
+
+        for (auto& t : tiles)
+            t->getLocalTimeView().resetZoom();
+
+        updateLiveButton();
+    };
+    addAndMakeVisible (resetZoomButton);
+
+    // --- sidebar -----------------------------------------------------------------
+    sidebar.onToggle = [this] (const juce::String& id, bool shown) { setSourceShown (id, shown); };
+    sidebar.onSolo = [this] (const juce::String& soloId)
+    {
+        auto& hidden = monitor.getSettings().hiddenSources;
+
+        for (auto& t : tiles)
+        {
+            const auto& id = t->getSnapshot().instanceId;
+
+            if (id == soloId) hidden.erase (id);
+            else              hidden.insert (id);
+        }
+
+        layoutDirty = true;
+    };
+    sidebar.onSetAll = [this] (bool shown)
+    {
+        auto& hidden = monitor.getSettings().hiddenSources;
+
+        if (shown)
+            hidden.clear();
+        else
+            for (auto& t : tiles)
+                hidden.insert (t->getSnapshot().instanceId);
+
+        layoutDirty = true;
+    };
+    sidebar.onNewVirtual = [this] { openVirtualPanel ({}, {}); };
+    sidebar.onRowMenu = [this] (const juce::String& id, bool isVirtual) { showSourceMenu (id, isVirtual); };
+    addChildComponent (sidebar);
+
+    updateControlsFromSettings();
+
+    setResizable (true, true);
+    setResizeLimits (1060, 460, 4000, 3000);
+    setSize (monitor.getSettings().editorWidth, monitor.getSettings().editorHeight);
+
+    startTimerHz (30);
+}
+
+MonitorEditor::~MonitorEditor()
+{
+    stopTimer();
+    tiles.clear();
+    setLookAndFeel (nullptr);
+}
+
+void MonitorEditor::settingsChanged()
+{
+    updateControlsFromSettings();
+    resized();
+}
+
+void MonitorEditor::updateControlsFromSettings()
+{
+    const auto& s = monitor.getSettings();
+
+    if (auto* b = viewButtons[(int) s.viewMode])
+        b->setToggleState (true, juce::dontSendNotification);
+
+    tiltBox.setSelectedItemIndex (indexOfClosest (kTilts, s.spectrumTilt), juce::dontSendNotification);
+    averageBox.setSelectedItemIndex (indexOfClosest (kAverages, (float) s.spectrumAverageSeconds), juce::dontSendNotification);
+    smoothingBox.setSelectedItemIndex (indexOfClosest (kSmoothings, s.spectrumSmoothing), juce::dontSendNotification);
+    holdAverageButton.setToggleState (s.spectrumAverageFrozen, juce::dontSendNotification);
+
+    const bool averaging = std::abs (s.spectrumAverageSeconds) > 0.0;
+    holdAverageButton.setEnabled (averaging);
+    resetAverageButton.setEnabled (averaging);
+    targetBox.setSelectedItemIndex (indexOfClosest (kTargets, s.loudnessTarget), juce::dontSendNotification);
+    resetOnPlayToggle.setToggleState (monitor.getResetOnPlay(), juce::dontSendNotification);
+    sidebarButton.setToggleState (s.sidebarVisible, juce::dontSendNotification);
+    linkToggle.setToggleState (s.linkViews, juce::dontSendNotification);
+    updateLiveButton();
+}
+
+void MonitorEditor::updateLiveButton()
+{
+    const auto& s = monitor.getSettings();
+    const bool held = s.linkViews ? s.sharedView.held
+                                  : std::any_of (tiles.begin(), tiles.end(), [] (auto& t) { return t->getLocalTimeView().held; });
+
+    liveButton.setButtonText (held ? "Go live" : "Live");
+    liveButton.setToggleState (! held, juce::dontSendNotification);
+    liveButton.setColour (juce::TextButton::buttonColourId, held ? theme::warn.withAlpha (0.85f) : theme::panelRaised);
+    liveButton.setColour (juce::TextButton::textColourOffId, held ? juce::Colours::black : theme::text);
+    liveButton.setColour (juce::TextButton::buttonOnColourId, theme::good.withAlpha (0.8f));
+}
+
+void MonitorEditor::setLinked (bool shouldLink)
+{
+    auto& s = monitor.getSettings();
+
+    if (s.linkViews == shouldLink)
+        return;
+
+    // unlinking: every tile starts from the shared view and then goes its own way
+    if (! shouldLink)
+        for (auto& t : tiles)
+            t->getLocalTimeView() = s.sharedView;
+
+    s.linkViews = shouldLink;
+    linkToggle.setToggleState (shouldLink, juce::dontSendNotification);
+    updateLiveButton();
+
+    for (auto& t : tiles)
+        t->repaint();
+}
+
+void MonitorEditor::setSourceShown (const juce::String& id, bool shown)
+{
+    auto& hidden = monitor.getSettings().hiddenSources;
+
+    if (shown) hidden.erase (id);
+    else       hidden.insert (id);
+
+    layoutDirty = true;
+}
+
+bool MonitorEditor::isShown (const SourceTile& t) const
+{
+    return monitor.getSettings().hiddenSources.count (t.getSnapshot().instanceId) == 0;
+}
+
+//==============================================================================
+void MonitorEditor::timerCallback()
+{
+    syncTiles();
+    updateLiveButton();   // a held view returns to live when scrolled past "now"
+}
+
+SourceTile* MonitorEditor::getFocusedTile() const
+{
+    const auto& id = monitor.getSettings().focusedInstanceId;
+
+    if (id.isEmpty())
+        return nullptr;
+
+    for (auto& t : tiles)
+        if (t->getSnapshot().instanceId == id && isShown (*t))
+            return t.get();
+
+    return nullptr;
+}
+
+void MonitorEditor::syncTiles()
+{
+    const auto analyzers = monitor.getEngine().getAnalyzers();
+
+    // drop tiles whose relay went away
+    const auto oldCount = tiles.size();
+    tiles.erase (std::remove_if (tiles.begin(), tiles.end(), [&] (const std::unique_ptr<SourceTile>& t)
+    {
+        return std::find (analyzers.begin(), analyzers.end(), t->getAnalyzer()) == analyzers.end();
+    }), tiles.end());
+
+    bool changed = tiles.size() != oldCount;
+
+    // add tiles for new relays
+    for (const auto& a : analyzers)
+    {
+        const bool known = std::any_of (tiles.begin(), tiles.end(), [&] (const auto& t) { return t->getAnalyzer() == a; });
+
+        if (! known)
+        {
+            auto tile = std::make_unique<SourceTile> (monitor, a);
+            tile->onToggleFocus = [this] (SourceTile& t) { toggleFocus (t); };
+            tile->onToggleLink = [this] { setLinked (! monitor.getSettings().linkViews); };
+            tile->onEditVirtual = [this] (const juce::String& id) { openVirtualPanel (id, {}); };
+            tile->onDeleteVirtual = [this] (const juce::String& id) { deleteVirtual (id); };
+            tile->onNewVirtual = [this] (const juce::String& id) { openVirtualPanel ({}, id); };
+            tile->onTimeViewChanged = [this]
+            {
+                if (monitor.getSettings().linkViews)
+                    for (auto& t : tiles)
+                        if (t->isVisible())
+                            t->repaint();
+
+                updateLiveButton();
+            };
+
+            if (! monitor.getSettings().linkViews)
+                tile->getLocalTimeView() = monitor.getSettings().sharedView;
+
+            addChildComponent (*tile);
+            tiles.push_back (std::move (tile));
+            changed = true;
+        }
+    }
+
+    const auto* focusedBefore = getFocusedTile();
+
+    for (auto& t : tiles)
+        t->refresh (t->isVisible());
+
+    // stable, label-based ordering (labels can change at any time)
+    std::vector<SourceTile*> before;
+
+    for (auto& t : tiles)
+        before.push_back (t.get());
+
+    std::stable_sort (tiles.begin(), tiles.end(), [] (const auto& a, const auto& b)
+    {
+        const int c = a->getSnapshot().label.compareNatural (b->getSnapshot().label);
+        return c != 0 ? c < 0 : a->getSnapshot().slotIndex < b->getSnapshot().slotIndex;
+    });
+
+    for (size_t i = 0; i < tiles.size(); ++i)
+        changed = changed || before[i] != tiles[i].get();
+
+    // disambiguate duplicate labels: "Vocals #1", "Vocals #2", ...
+    std::map<juce::String, int> totals, seen;
+
+    for (auto& t : tiles)
+        ++totals[t->getSnapshot().label];
+
+    for (auto& t : tiles)
+    {
+        const auto& label = t->getSnapshot().label;
+        const int index = ++seen[label];
+        t->setDisplayName (totals[label] > 1 ? label + " #" + juce::String (index) : label);
+    }
+
+    // visibility changes (sidebar) also need a new layout
+    for (auto& t : tiles)
+        if (! isShown (*t) && t->isVisible())
+            layoutDirty = true;
+
+    if (changed || layoutDirty || focusedBefore != getFocusedTile())
+        layoutTiles();
+
+    if (changed)
+        repaint (topBar);
+
+    updateSidebar();
+}
+
+void MonitorEditor::updateSidebar()
+{
+    if (! sidebar.isVisible())
+        return;
+
+    std::vector<SourceSidebar::Row> rows;
+    rows.reserve (tiles.size());
+
+    for (auto& t : tiles)
+    {
+        const auto& s = t->getSnapshot();
+        SourceSidebar::Row row;
+        row.id = s.instanceId;
+        row.name = t->getDisplayName();
+        row.colour = s.colour;
+        row.shown = isShown (*t);
+        row.isVirtual = s.isVirtual;
+        row.alive = s.alive;
+        row.receiving = s.receiving;
+        row.peakDb = juce::jmax (s.peakDb[0], s.numChannels > 1 ? s.peakDb[1] : -100.0f);
+        row.shortTerm = s.shortTerm;
+        rows.push_back (std::move (row));
+    }
+
+    sidebar.setRows (std::move (rows));
+}
+
+void MonitorEditor::toggleFocus (SourceTile& tile)
+{
+    auto& id = monitor.getSettings().focusedInstanceId;
+    id = (getFocusedTile() == &tile) ? juce::String() : tile.getSnapshot().instanceId;
+    layoutTiles();
+}
+
+void MonitorEditor::layoutTiles()
+{
+    layoutDirty = false;
+
+    auto* focusedTile = getFocusedTile();
+    std::vector<SourceTile*> shown;
+
+    for (auto& t : tiles)
+    {
+        t->setFocused (t.get() == focusedTile);
+
+        if (isShown (*t) && (focusedTile == nullptr || t.get() == focusedTile))
+            shown.push_back (t.get());
+        else
+            t->setVisible (false);
+    }
+
+    const int n = (int) shown.size();
+
+    if (n == 0)
+    {
+        repaint();
+        return;
+    }
+
+    // pick the column count that gives the largest tiles close to 16:10
+    constexpr int gap = 6;
+    constexpr float aspect = 1.6f;
+    int bestCols = 1;
+    float bestScore = 0.0f;
+
+    for (int cols = 1; cols <= n; ++cols)
+    {
+        const int rows = (n + cols - 1) / cols;
+        const float w = (float) (tileArea.getWidth() - gap * (cols - 1)) / (float) cols;
+        const float h = (float) (tileArea.getHeight() - gap * (rows - 1)) / (float) rows;
+        const float score = juce::jmin (w / aspect, h);
+
+        if (score > bestScore)
+        {
+            bestScore = score;
+            bestCols = cols;
+        }
+    }
+
+    const int cols = bestCols;
+    const int rows = (n + cols - 1) / cols;
+    const float w = (float) (tileArea.getWidth() - gap * (cols - 1)) / (float) cols;
+    const float h = (float) (tileArea.getHeight() - gap * (rows - 1)) / (float) rows;
+
+    for (int i = 0; i < n; ++i)
+    {
+        const int c = i % cols, r = i / cols;
+        const int x0 = tileArea.getX() + juce::roundToInt ((float) c * (w + gap));
+        const int y0 = tileArea.getY() + juce::roundToInt ((float) r * (h + gap));
+        const int x1 = tileArea.getX() + juce::roundToInt ((float) c * (w + gap) + w);
+        const int y1 = tileArea.getY() + juce::roundToInt ((float) r * (h + gap) + h);
+
+        shown[(size_t) i]->setBounds (juce::Rectangle<int>::leftTopRightBottom (x0, y0, x1, y1));
+        shown[(size_t) i]->setVisible (true);
+    }
+
+    repaint();
+}
+
+//==============================================================================
+void MonitorEditor::paint (juce::Graphics& g)
+{
+    g.fillAll (theme::background);
+
+    g.setColour (theme::panel);
+    g.fillRect (topBar);
+    g.fillRect (timeBar);
+    g.setColour (theme::grid);
+    g.fillRect (topBar.withTop (topBar.getBottom() - 1));
+    g.fillRect (timeBar.withTop (timeBar.getBottom() - 1));
+
+    {
+        auto bar = topBar.reduced (12, 0);
+        bar.removeFromLeft (84);
+        g.setColour (theme::text);
+        g.setFont (theme::font (15.0f, true));
+        g.drawText ("AM MONITOR", bar.removeFromLeft (120), juce::Justification::centredLeft, false);
+
+        const int n = (int) tiles.size();
+        g.setColour (theme::textDim);
+        g.setFont (theme::font (12.0f));
+        g.drawText (juce::String (n) + (n == 1 ? " source" : " sources"), bar, juce::Justification::centredRight, false);
+    }
+
+    {
+        g.setColour (theme::gridStrong);
+        g.fillRect (resetZoomButton.getRight() + 10, timeBar.getY() + 7, 1, timeBar.getHeight() - 14);
+
+        g.setColour (theme::textDim);
+        g.setFont (theme::font (10.5f, true));
+        g.drawText ("SPECTRUM", juce::Rectangle<int> (resetZoomButton.getRight() + 20, timeBar.getY(), 70, timeBar.getHeight()),
+                    juce::Justification::centredLeft, false);
+
+        auto hint = timeBar.reduced (12, 0).withTrimmedLeft (tiltBox.getRight() + 16 - timeBar.getX());
+
+        if (hint.getWidth() > 240)
+        {
+            g.setFont (theme::font (11.0f));
+            g.drawText ("wheel: zoom   shift+wheel / drag: scroll   alt+wheel: vertical   double-click: focus",
+                        hint, juce::Justification::centredRight, true);
+        }
+    }
+
+    const bool anyShown = std::any_of (tiles.begin(), tiles.end(), [this] (auto& t) { return isShown (*t); });
+
+    if (anyShown)
+        return;
+
+    auto msg = tileArea.withSizeKeepingCentre (juce::jmin (560, tileArea.getWidth()), 80);
+
+    if (! monitor.getEngine().isBusAvailable())
+    {
+        g.setColour (theme::bad);
+        g.setFont (theme::font (16.0f, true));
+        g.drawText ("Shared bus unavailable", msg.removeFromTop (28), juce::Justification::centred, false);
+        g.setColour (theme::textDim);
+        g.setFont (theme::font (13.0f));
+        g.drawFittedText (monitor.getEngine().getBusError(), msg, juce::Justification::centredTop, 3);
+        return;
+    }
+
+    const bool none = tiles.empty();
+    g.setColour (theme::text);
+    g.setFont (theme::font (16.0f, true));
+    g.drawText (none ? "No AM Relay instances found" : "All sources are hidden",
+                msg.removeFromTop (28), juce::Justification::centred, false);
+    g.setColour (theme::textDim);
+    g.setFont (theme::font (13.0f));
+    g.drawFittedText (none ? "Insert AM Relay on any track, at any point of an FX chain.\n"
+                             "Each instance appears here automatically with its label."
+                           : "Enable them in the Sources list on the left.",
+                      msg, juce::Justification::centredTop, 3);
+}
+
+void MonitorEditor::resized()
+{
+    auto& s = monitor.getSettings();
+    s.editorWidth = getWidth();
+    s.editorHeight = getHeight();
+
+    auto bounds = getLocalBounds();
+    topBar = bounds.removeFromTop (kTopBarHeight);
+    timeBar = bounds.removeFromTop (kTimeBarHeight);
+
+    sidebar.setVisible (s.sidebarVisible);
+
+    if (s.sidebarVisible)
+        sidebar.setBounds (bounds.removeFromLeft (kSidebarWidth));
+
+    tileArea = bounds.reduced (8);
+
+    // top bar
+    auto bar = topBar.reduced (12, 8);
+    sidebarButton.setBounds (bar.removeFromLeft (76));
+    bar.removeFromLeft (8);
+    bar.removeFromLeft (120);   // title
+    bar.removeFromRight (80);   // source count
+
+    const int viewWidth = juce::jlimit (72, 96, (bar.getWidth() - 460) / 5);
+
+    for (auto* b : viewButtons)
+        b->setBounds (bar.removeFromLeft (viewWidth));
+
+    bar.removeFromLeft (12);
+
+    targetBox.setBounds (bar.removeFromLeft (juce::jlimit (110, 132, bar.getWidth() - 200)));
+    bar.removeFromLeft (12);
+    resetButton.setBounds (bar.removeFromLeft (60));
+    bar.removeFromLeft (8);
+    resetOnPlayToggle.setBounds (bar.removeFromLeft (juce::jmin (120, bar.getWidth())));
+
+    // time bar
+    auto tb = timeBar.reduced (12, 5);
+    liveButton.setBounds (tb.removeFromLeft (76));
+    tb.removeFromLeft (12);
+    linkToggle.setBounds (tb.removeFromLeft (180));
+    tb.removeFromLeft (6);
+    resetZoomButton.setBounds (tb.removeFromLeft (92));
+
+    tb.removeFromLeft (86);   // separator + "SPECTRUM" caption
+    averageBox.setBounds (tb.removeFromLeft (150));
+    tb.removeFromLeft (6);
+    holdAverageButton.setBounds (tb.removeFromLeft (72));
+    tb.removeFromLeft (4);
+    resetAverageButton.setBounds (tb.removeFromLeft (76));
+    tb.removeFromLeft (10);
+    smoothingBox.setBounds (tb.removeFromLeft (124));
+    tb.removeFromLeft (6);
+    tiltBox.setBounds (tb.removeFromLeft (118));
+
+    if (virtualPanel != nullptr)
+        virtualPanel->setBounds (getLocalBounds());
+
+    layoutTiles();
+    repaint();
+}
+
+//==============================================================================
+void MonitorEditor::openVirtualPanel (const juce::String& editId, const juce::String& preselectId)
+{
+    auto& settings = monitor.getSettings();
+
+    std::vector<VirtualTrackPanel::Candidate> candidates;
+
+    for (auto& t : tiles)
+        if (! t->getSnapshot().isVirtual)
+            candidates.push_back ({ t->getSnapshot().instanceId, t->getDisplayName(), t->getSnapshot().colour });
+
+    VirtualSourceDef def;
+    const bool isNew = editId.isEmpty();
+
+    if (isNew)
+    {
+        def.id = VirtualSourceDef::makeId();
+        def.colourArgb = theme::paletteColour ((int) settings.virtualSources.size() + 5).getARGB();
+
+        if (preselectId.isNotEmpty())
+            def.members.push_back ({ preselectId, 0.0f });
+    }
+    else
+    {
+        const auto it = std::find_if (settings.virtualSources.begin(), settings.virtualSources.end(),
+                                      [&] (const VirtualSourceDef& d) { return d.id == editId; });
+
+        if (it == settings.virtualSources.end())
+            return;
+
+        def = *it;
+
+        // keep members whose relay is currently missing selectable
+        for (const auto& m : def.members)
+        {
+            const bool known = std::any_of (candidates.begin(), candidates.end(), [&] (const auto& c) { return c.id == m.instanceId; });
+
+            if (! known)
+                candidates.push_back ({ m.instanceId, "(offline source)", theme::textDim });
+        }
+    }
+
+    virtualPanel = std::make_unique<VirtualTrackPanel> (std::move (candidates), def, isNew);
+
+    auto safe = juce::Component::SafePointer<MonitorEditor> (this);
+    virtualPanel->onSave = [safe] (const VirtualSourceDef& d)
+    {
+        juce::MessageManager::callAsync ([safe, d] { if (safe != nullptr) { safe->saveVirtual (d); safe->closeVirtualPanel(); } });
+    };
+    virtualPanel->onCancel = [safe]
+    {
+        juce::MessageManager::callAsync ([safe] { if (safe != nullptr) safe->closeVirtualPanel(); });
+    };
+    virtualPanel->onDelete = [safe, id = def.id]
+    {
+        juce::MessageManager::callAsync ([safe, id] { if (safe != nullptr) { safe->deleteVirtual (id); safe->closeVirtualPanel(); } });
+    };
+
+    addAndMakeVisible (*virtualPanel);
+    virtualPanel->setBounds (getLocalBounds());
+    virtualPanel->grabKeyboardFocus();
+}
+
+void MonitorEditor::closeVirtualPanel()
+{
+    virtualPanel.reset();
+}
+
+void MonitorEditor::saveVirtual (const VirtualSourceDef& def)
+{
+    auto& list = monitor.getSettings().virtualSources;
+    const auto it = std::find_if (list.begin(), list.end(), [&] (const VirtualSourceDef& d) { return d.id == def.id; });
+
+    if (it != list.end())
+        *it = def;
+    else
+        list.push_back (def);
+
+    monitor.applyVirtualSources();
+    layoutDirty = true;
+}
+
+void MonitorEditor::deleteVirtual (const juce::String& id)
+{
+    auto& s = monitor.getSettings();
+    s.virtualSources.erase (std::remove_if (s.virtualSources.begin(), s.virtualSources.end(),
+                                            [&] (const VirtualSourceDef& d) { return d.id == id; }),
+                            s.virtualSources.end());
+    s.hiddenSources.erase (id);
+    s.viewOverrides.erase (id);
+
+    if (s.focusedInstanceId == id)
+        s.focusedInstanceId = {};
+
+    monitor.applyVirtualSources();
+    layoutDirty = true;
+}
+
+void MonitorEditor::showSourceMenu (const juce::String& id, bool isVirtual)
+{
+    juce::PopupMenu menu;
+
+    if (isVirtual)
+    {
+        menu.addItem (1, "Edit virtual track...");
+        menu.addItem (2, "Delete virtual track");
+    }
+    else
+    {
+        menu.addItem (3, "New virtual track with this source...");
+    }
+
+    menu.addSeparator();
+    menu.addItem (4, "Show only this source");
+
+    menu.showMenuAsync (juce::PopupMenu::Options().withMousePosition(),
+                        [safe = juce::Component::SafePointer<MonitorEditor> (this), id] (int result)
+    {
+        if (safe == nullptr)
+            return;
+
+        if (result == 1)      safe->openVirtualPanel (id, {});
+        else if (result == 2) safe->deleteVirtual (id);
+        else if (result == 3) safe->openVirtualPanel ({}, id);
+        else if (result == 4 && safe->sidebar.onSolo != nullptr) safe->sidebar.onSolo (id);
+    });
+}
