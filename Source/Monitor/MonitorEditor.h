@@ -4,6 +4,7 @@
 #include "SourceSidebar.h"
 #include "VirtualTrackPanel.h"
 #include "LoudnessReport.h"
+#include "HelpOverlay.h"
 #include "Shared/Theme.h"
 
 class MonitorEditor final : public juce::AudioProcessorEditor,
@@ -14,6 +15,9 @@ public:
     ~MonitorEditor() override;
 
     void paint (juce::Graphics&) override;
+    void paintOverChildren (juce::Graphics&) override;
+    bool keyPressed (const juce::KeyPress&) override;
+    void showHelp();
     void resized() override;
 
     /** Called when the processor's state was restored. */
@@ -40,6 +44,14 @@ private:
     void saveVirtual (const am::VirtualSourceDef&);
     void deleteVirtual (const juce::String& id);
     void showSourceMenu (const juce::String& id, bool isVirtual);
+
+    // layout: order, groups, saved layouts
+    int groupRank (const juce::String& sourceId) const;
+    int orderRank (const juce::String& sourceId) const;
+    void handleHeaderDrag (am::SourceTile&, juce::Point<int>, int phase);
+    void moveToGroup (const juce::String& sourceId, const juce::String& groupId);
+    void showGroupMenu (const juce::String& groupId);
+    void askForName (const juce::String& title, const juce::String& initial, std::function<void (const juce::String&)> onOk);
 
     // export / menu
     void showMoreMenu();
@@ -70,11 +82,16 @@ private:
 
     am::SourceSidebar sidebar;
     std::unique_ptr<am::VirtualTrackPanel> virtualPanel;
+    std::unique_ptr<am::HelpOverlay> helpOverlay;
 
     std::vector<std::unique_ptr<am::SourceTile>> tiles;   // display order
     juce::Rectangle<int> topBar, timeBar, tileArea;
     bool layoutDirty = true;
     bool renderBannerShown = false;
+
+    am::SourceTile* dragTile = nullptr;
+    am::SourceTile* dropTarget = nullptr;
+    bool dropAfter = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MonitorEditor)
 };

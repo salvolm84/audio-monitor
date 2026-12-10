@@ -15,6 +15,11 @@ namespace am
             juce::Colour colour;
             bool shown = true, alive = true, receiving = true, isVirtual = false;
             float peakDb = -100.0f, shortTerm = -100.0f;
+
+            // group header rows
+            bool isGroupHeader = false, collapsed = false;
+            juce::String groupId;                 // empty = "Ungrouped"
+            int memberCount = 0, shownCount = 0;
         };
 
         SourceSidebar();
@@ -29,6 +34,7 @@ namespace am
         std::function<void (bool)> onShowOtherProjects;
         void setShowOtherProjects (bool shown)   { otherProjectsToggle.setToggleState (shown, juce::dontSendNotification); }
         std::function<void (const juce::String& id, bool isVirtual)> onRowMenu;
+        std::function<void (const juce::String& groupId)> onGroupVisibility, onGroupCollapse, onGroupMenu;
 
         void paint (juce::Graphics&) override;
         void resized() override;

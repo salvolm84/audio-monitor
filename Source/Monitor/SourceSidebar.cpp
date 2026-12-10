@@ -52,10 +52,16 @@ void SourceSidebar::paint (juce::Graphics& g)
     g.setFont (theme::font (12.0f, true));
     g.drawText ("SOURCES", header, juce::Justification::centredLeft, false);
 
-    const auto shown = std::count_if (rows.begin(), rows.end(), [] (const Row& r) { return r.shown; });
+    int shown = 0, total = 0;
+
+    for (const auto& r : rows)
+    {
+        if (r.isGroupHeader && r.collapsed)  { shown += r.shownCount; total += r.memberCount; }
+        else if (! r.isGroupHeader)          { shown += r.shown ? 1 : 0; ++total; }
+    }
     g.setColour (theme::textDim);
     g.setFont (theme::font (11.0f));
-    g.drawText (juce::String ((int) shown) + "/" + juce::String ((int) rows.size()),
+    g.drawText (juce::String ((int) shown) + "/" + juce::String ((int) total),
                 header.withTrimmedLeft (64), juce::Justification::centredLeft, false);
 
     g.setColour (theme::textDim.withAlpha (0.7f));
@@ -105,6 +111,51 @@ void SourceSidebar::List::paint (juce::Graphics& g)
         {
             g.setColour (theme::panelRaised);
             g.fillRect (r);
+        }
+
+        if (row.isGroupHeader)
+        {
+            g.setColour (theme::grid);
+            g.fillRect (r.getX(), r.getY(), r.getWidth(), 1);
+            r = r.reduced (10, 0);
+
+            // tri-state checkbox: all / some / none shown
+            auto box = r.removeFromLeft (16).withSizeKeepingCentre (14, 14).toFloat();
+            const bool all = row.memberCount > 0 && row.shownCount == row.memberCount;
+            const bool some = row.shownCount > 0 && ! all;
+            g.setColour (all ? theme::accent : theme::panelRaised.brighter (0.1f));
+            g.fillRoundedRectangle (box, 3.0f);
+            g.setColour (all || some ? theme::accent : theme::gridStrong);
+            g.drawRoundedRectangle (box, 3.0f, 1.0f);
+
+            if (some)
+                g.fillRect (box.reduced (3.0f, 6.0f));
+
+            r.removeFromLeft (8);
+
+            // caret
+            if (row.groupId.isNotEmpty())
+            {
+                auto caret = r.removeFromLeft (12).toFloat().withSizeKeepingCentre (8.0f, 8.0f);
+                juce::Path p;
+
+                if (row.collapsed) p.addTriangle (caret.getX(), caret.getY(), caret.getRight(), caret.getCentreY(), caret.getX(), caret.getBottom());
+                else               p.addTriangle (caret.getX(), caret.getY(), caret.getRight(), caret.getY(), caret.getCentreX(), caret.getBottom());
+
+                g.setColour (theme::textDim);
+                g.fillPath (p);
+                r.removeFromLeft (4);
+            }
+
+            g.setColour (theme::textDim);
+            g.setFont (theme::font (11.0f));
+            g.drawText (juce::String (row.shownCount) + "/" + juce::String (row.memberCount), r.removeFromRight (40),
+                        juce::Justification::centredRight, false);
+
+            g.setColour (theme::text);
+            g.setFont (theme::font (11.5f, true));
+            g.drawText (row.name.toUpperCase(), r, juce::Justification::centredLeft, true);
+            continue;
         }
 
         r = r.reduced (10, 0);
@@ -182,6 +233,26 @@ void SourceSidebar::List::mouseDown (const juce::MouseEvent& e)
         return;
 
     const auto& row = owner.rows[(size_t) i];
+
+    if (row.isGroupHeader)
+    {
+        if (e.mods.isPopupMenu())
+        {
+            if (owner.onGroupMenu != nullptr && row.groupId.isNotEmpty())
+                owner.onGroupMenu (row.groupId);
+        }
+        else if (e.x < 34 || row.groupId.isEmpty())
+        {
+            if (owner.onGroupVisibility != nullptr)
+                owner.onGroupVisibility (row.groupId);
+        }
+        else if (owner.onGroupCollapse != nullptr)
+        {
+            owner.onGroupCollapse (row.groupId);
+        }
+
+        return;
+    }
 
     if (e.mods.isPopupMenu())
     {

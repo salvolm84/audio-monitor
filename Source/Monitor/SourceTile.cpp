@@ -1285,7 +1285,7 @@ void SourceTile::drawLoudness (juce::Graphics& g, juce::Rectangle<int> r)
     {
         const bool wide = top.getWidth() > 300;
         auto big = wide ? top.removeFromLeft (top.getWidth() / 2) : top.removeFromTop (top.getHeight() / 2);
-        const float bigSize = juce::jlimit (16.0f, 44.0f, (float) big.getHeight() * 0.55f);
+        const float bigSize = juce::jlimit (16.0f, 44.0f, ((float) big.getHeight() - 48.0f) / 1.1f);   // leaves room for caption, duration and PASS / FAIL
 
         g.setColour (theme::textDim);
         g.setFont (theme::font (10.5f));
@@ -1308,11 +1308,11 @@ void SourceTile::drawLoudness (juce::Graphics& g, juce::Rectangle<int> r)
             auto line = big.removeFromTop (14);
             g.setFont (theme::font (10.5f));
             g.setColour (theme::textDim);
-            const auto head = formatDuration (snap.loudnessSeconds) + "   " + standard.name + "  ";
-            g.drawText (head, line, juce::Justification::centredLeft, false);
-            line.removeFromLeft (juce::roundToInt (juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), head)));
+            g.drawText (formatDuration (snap.loudnessSeconds) + "   " + standard.name, line, juce::Justification::centredLeft, true);
 
-            if (snap.loudnessSeconds >= 3.0 && line.getWidth() > 60)
+            line = big.removeFromTop (17);
+
+            if (snap.loudnessSeconds >= 3.0 && line.getHeight() >= 12 && line.getWidth() > 100)
             {
                 const auto drawBadge = [&] (const juce::String& badgeText, bool ok)
                 {
@@ -1326,7 +1326,8 @@ void SourceTile::drawLoudness (juce::Graphics& g, juce::Rectangle<int> r)
                     line.removeFromLeft (4);
                 };
 
-                drawBadge (integratedCompliant (snap, standard) ? "I PASS" : "I FAIL", integratedCompliant (snap, standard));
+                if (snap.integrated > -99.0f)
+                    drawBadge (integratedCompliant (snap, standard) ? "I PASS" : "I FAIL", integratedCompliant (snap, standard));
                 drawBadge (truePeakCompliant (snap, standard) ? "TP PASS" : "TP FAIL", truePeakCompliant (snap, standard));
             }
         }
@@ -1630,14 +1631,14 @@ void SourceTile::drawPhase (juce::Graphics& g, juce::Rectangle<int> r)
 
         g.setColour (reliable ? theme::text : theme::textDim);
         g.setFont (theme::font (big, true));
-        const auto cell = row.getWidth() / 3;
-        g.drawText (delayText, row.removeFromLeft (cell), juce::Justification::centredLeft, false);
+        g.drawText (delayText, row.removeFromLeft (row.getWidth() * 45 / 100), juce::Justification::centredLeft, true);
 
+        g.setFont (theme::font (big * 0.62f, true));
         g.setColour (! reliable ? theme::textDim : (inverted ? theme::bad : theme::good));
-        g.drawText (inverted ? "INVERTED" : "polarity ok", row.removeFromLeft (cell), juce::Justification::centredLeft, false);
+        g.drawText (inverted ? "INVERTED" : "polarity ok", row.removeFromLeft (row.getWidth() * 60 / 100), juce::Justification::centredLeft, true);
 
         g.setColour (strength >= 0.7f ? theme::good : (reliable ? theme::warn : theme::textDim));
-        g.drawText (juce::String (snap.phaseCoefficient, 2), row, juce::Justification::centredLeft, false);
+        g.drawText ("r " + juce::String (snap.phaseCoefficient, 2), row, juce::Justification::centredRight, true);
 
         g.setColour (theme::textDim);
         g.setFont (theme::font (10.5f));
@@ -1663,7 +1664,9 @@ void SourceTile::drawPhase (juce::Graphics& g, juce::Rectangle<int> r)
 
     g.setFont (theme::font (9.5f));
 
-    for (double ms = -20.0; ms <= 20.0 + 1.0e-9; ms += 5.0)
+    const double labelStep = plot.getWidth() / (2.0 * maxLagMs / 5.0) >= 46.0 ? 5.0 : 10.0;
+
+    for (double ms = -20.0; ms <= 20.0 + 1.0e-9; ms += labelStep)
     {
         if (std::abs (ms) > maxLagMs + 1.0e-9)
             continue;
@@ -1806,9 +1809,20 @@ void SourceTile::timeViewChanged()
 
 void SourceTile::mouseDown (const juce::MouseEvent& e)
 {
+    // keep keyboard shortcuts working after clicking into the grid
+    if (auto* editor = getParentComponent())
+        editor->grabKeyboardFocus();
+
     if (e.mods.isPopupMenu())
     {
         showContextMenu();
+        return;
+    }
+
+    if (e.mods.isLeftButtonDown() && e.y < kHeaderHeight)
+    {
+        headerDrag = true;   // may become a reorder drag
+        headerDragActive = false;
         return;
     }
 
@@ -1822,6 +1836,23 @@ void SourceTile::mouseDown (const juce::MouseEvent& e)
 
 void SourceTile::mouseDrag (const juce::MouseEvent& e)
 {
+    if (headerDrag)
+    {
+        const auto pos = e.getEventRelativeTo (getParentComponent()).getPosition();
+
+        if (! headerDragActive && e.getDistanceFromDragStart() > 6 && onHeaderDrag != nullptr)
+        {
+            headerDragActive = true;
+            setMouseCursor (juce::MouseCursor::DraggingHandCursor);
+            onHeaderDrag (*this, pos, 0);
+        }
+
+        if (headerDragActive && onHeaderDrag != nullptr)
+            onHeaderDrag (*this, pos, 1);
+
+        return;
+    }
+
     if (! dragging || plotArea.isEmpty())
         return;
 
@@ -1842,8 +1873,12 @@ void SourceTile::mouseDrag (const juce::MouseEvent& e)
     timeViewChanged();
 }
 
-void SourceTile::mouseUp (const juce::MouseEvent&)
+void SourceTile::mouseUp (const juce::MouseEvent& e)
 {
+    if (headerDrag && headerDragActive && onHeaderDrag != nullptr)
+        onHeaderDrag (*this, e.getEventRelativeTo (getParentComponent()).getPosition(), 2);
+
+    headerDrag = headerDragActive = false;
     dragging = false;
     setMouseCursor (juce::MouseCursor::NormalCursor);
 }

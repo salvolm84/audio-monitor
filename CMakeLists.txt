@@ -83,6 +83,7 @@ juce_add_plugin(AMMonitor
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
     IS_MIDI_EFFECT FALSE
+    EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     COPY_PLUGIN_AFTER_BUILD ${AM_COPY_PLUGINS}
     PLUGIN_MANUFACTURER_CODE SLMm
     PLUGIN_CODE AmMn
@@ -117,6 +118,8 @@ target_sources(AMMonitor PRIVATE
     Source/Monitor/VirtualTrackPanel.cpp
     Source/Monitor/LoudnessReport.h
     Source/Monitor/LoudnessReport.cpp
+    Source/Monitor/HelpOverlay.h
+    Source/Monitor/HelpOverlay.cpp
     Source/Monitor/MonitorEditor.h
     Source/Monitor/MonitorEditor.cpp)
 
@@ -156,6 +159,7 @@ if(AM_BUILD_TESTS)
         Source/Monitor/SourceSidebar.cpp
         Source/Monitor/VirtualTrackPanel.cpp
         Source/Monitor/LoudnessReport.cpp
+        Source/Monitor/HelpOverlay.cpp
         Source/Monitor/MonitorEditor.cpp)
     target_include_directories(AMPreview PRIVATE Source)
     target_compile_definitions(AMPreview PRIVATE

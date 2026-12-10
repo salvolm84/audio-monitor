@@ -110,6 +110,14 @@ namespace am
         bool spectrumDifference = false;  // plot curves relative to the active reference
         std::map<juce::String, std::set<juce::String>> spectrumOverlays;   // tile id -> overlaid source ids
 
+        // layout
+        struct Group { juce::String id, name; bool collapsed = false; };
+        struct SavedLayout { juce::String name; juce::ValueTree view; };
+        std::vector<juce::String> sourceOrder;                // custom tile order (others follow by label)
+        std::vector<Group> groups;
+        std::map<juce::String, juce::String> sourceGroups;    // source id -> group id
+        std::vector<SavedLayout> layouts;
+
         bool syncToPlayback = true;       // REAPER: show what is being heard, not what is rendered ahead
         bool showAllProjects = false;     // also show relays of other projects / REAPER instances
     };
@@ -160,6 +168,10 @@ public:
 
     /** Applies the project scope (own project + "show all") to the engine. */
     void applyProjectScope();
+
+    /** Saved layouts: the view part of the settings. */
+    juce::ValueTree captureLayout() const;
+    void applyLayout (const juce::ValueTree&);
     //==============================================================================
     am::AnalysisEngine& getEngine() noexcept             { return engine; }
     am::MonitorSettings& getSettings() noexcept          { return settings; }
@@ -178,6 +190,8 @@ public:
 
 private:
     void timerCallback() override   { applyProjectScope(); }
+    void writeViewState (juce::ValueTree&) const;
+    void readViewState (const juce::ValueTree&);
 
     am::ReaperHost reaper;
     am::AnalysisEngine engine;

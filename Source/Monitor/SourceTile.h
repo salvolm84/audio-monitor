@@ -40,6 +40,9 @@ namespace am
         std::function<void (SourceTile&)> onToggleFocus;
         std::function<void()> onTimeViewChanged;
         std::function<void()> onToggleLink;
+
+        /** Header drag to reorder: phase 0 = start, 1 = move, 2 = drop. Position in parent coordinates. */
+        std::function<void (SourceTile&, juce::Point<int>, int phase)> onHeaderDrag;
         std::function<void (const juce::String& virtualId)> onEditVirtual, onDeleteVirtual;
         std::function<void (const juce::String& withSourceId)> onNewVirtual;
 
@@ -97,7 +100,7 @@ namespace am
         // plot area of the last paint (for mouse mapping)
         juce::Rectangle<float> plotArea;
         juce::Point<float> lastDrag;
-        bool dragging = false;
+        bool dragging = false, headerDrag = false, headerDragActive = false;
 
         std::vector<WaveColumn> columns;
         std::vector<float> rawL, rawR;

@@ -79,29 +79,40 @@ void MonitorProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 }
 
 //==============================================================================
-void MonitorProcessor::getStateInformation (juce::MemoryBlock& dest)
+// View state: everything a saved layout restores (also part of the project state)
+void MonitorProcessor::writeViewState (juce::ValueTree& state) const
 {
-    juce::ValueTree state ("AMMonitor");
-    state.setProperty ("version", 1, nullptr);
+    const auto& view = settings.sharedView;
     state.setProperty ("viewMode", (int) settings.viewMode, nullptr);
-    state.setProperty ("span", settings.sharedView.spanSeconds, nullptr);
-    state.setProperty ("waveGain", settings.sharedView.waveGain, nullptr);
-    state.setProperty ("loudTop", settings.sharedView.loudTop, nullptr);
-    state.setProperty ("loudRange", settings.sharedView.loudRange, nullptr);
+    state.setProperty ("span", view.spanSeconds, nullptr);
+    state.setProperty ("waveGain", view.waveGain, nullptr);
+    state.setProperty ("loudTop", view.loudTop, nullptr);
+    state.setProperty ("loudRange", view.loudRange, nullptr);
+    state.setProperty ("specCeil", view.specCeil, nullptr);
+    state.setProperty ("specRange", view.specRange, nullptr);
     state.setProperty ("linkViews", settings.linkViews, nullptr);
     state.setProperty ("sidebar", settings.sidebarVisible, nullptr);
-    state.setProperty ("syncPlayback", settings.syncToPlayback, nullptr);
-    state.setProperty ("allProjects", settings.showAllProjects, nullptr);
     state.setProperty ("tilt", settings.spectrumTilt, nullptr);
     state.setProperty ("specAverage", settings.spectrumAverageSeconds, nullptr);
     state.setProperty ("specSmoothing", settings.spectrumSmoothing, nullptr);
     state.setProperty ("target", settings.loudnessTarget, nullptr);
     state.setProperty ("standard", settings.loudnessStandard, nullptr);
     state.setProperty ("meterStandard", (int) settings.meterStandard, nullptr);
-    state.setProperty ("resetOnPlay", resetOnPlay.load(), nullptr);
-    state.setProperty ("width", settings.editorWidth, nullptr);
-    state.setProperty ("height", settings.editorHeight, nullptr);
     state.setProperty ("focused", settings.focusedInstanceId, nullptr);
+
+    const auto list = [&state] (const char* type, const char* item, const auto& ids)
+    {
+        juce::ValueTree tree (type);
+
+        for (const auto& id : ids)
+        {
+            juce::ValueTree t (item);
+            t.setProperty ("id", id, nullptr);
+            tree.appendChild (t, nullptr);
+        }
+
+        state.appendChild (tree, nullptr);
+    };
 
     juce::ValueTree overrides ("Overrides");
 
@@ -114,17 +125,117 @@ void MonitorProcessor::getStateInformation (juce::MemoryBlock& dest)
     }
 
     state.appendChild (overrides, nullptr);
+    list ("Hidden", "Source", settings.hiddenSources);
+    list ("Order", "Source", settings.sourceOrder);
 
-    juce::ValueTree hidden ("Hidden");
+    juce::ValueTree groups ("Groups");
 
-    for (const auto& id : settings.hiddenSources)
+    for (const auto& gr : settings.groups)
     {
-        juce::ValueTree h ("Source");
-        h.setProperty ("id", id, nullptr);
-        hidden.appendChild (h, nullptr);
+        juce::ValueTree t ("Group");
+        t.setProperty ("id", gr.id, nullptr);
+        t.setProperty ("name", gr.name, nullptr);
+        t.setProperty ("collapsed", gr.collapsed, nullptr);
+
+        for (const auto& [source, groupId] : settings.sourceGroups)
+        {
+            if (groupId == gr.id)
+            {
+                juce::ValueTree m ("Member");
+                m.setProperty ("id", source, nullptr);
+                t.appendChild (m, nullptr);
+            }
+        }
+
+        groups.appendChild (t, nullptr);
     }
 
-    state.appendChild (hidden, nullptr);
+    state.appendChild (groups, nullptr);
+}
+
+void MonitorProcessor::readViewState (const juce::ValueTree& state)
+{
+    const int numModes = (int) am::ViewMode::numModes;
+    settings.viewMode = (am::ViewMode) juce::jlimit (0, numModes - 1, (int) state.getProperty ("viewMode", 0));
+
+    auto& view = settings.sharedView;
+    view = {};
+    view.spanSeconds = juce::jlimit (am::TimeView::kMinSpan, am::TimeView::kMaxSpan, (double) state.getProperty ("span", am::TimeView::kDefaultSpan));
+    view.waveGain = juce::jlimit (1.0f, am::TimeView::kMaxWaveGain, (float) state.getProperty ("waveGain", 1.0f));
+    view.loudRange = juce::jlimit (am::TimeView::kMinLoudRange, am::TimeView::kMaxLoudRange, (float) state.getProperty ("loudRange", 48.0f));
+    view.loudTop = (float) state.getProperty ("loudTop", 0.0f);
+    view.clampLoudness();
+    view.specCeil = juce::jlimit (-60.0f, 0.0f, (float) state.getProperty ("specCeil", -20.0f));
+    view.specRange = juce::jlimit (24.0f, 120.0f, (float) state.getProperty ("specRange", 80.0f));
+
+    settings.linkViews = (bool) state.getProperty ("linkViews", true);
+    settings.sidebarVisible = (bool) state.getProperty ("sidebar", true);
+    settings.spectrumTilt = (float) state.getProperty ("tilt", 0.0f);
+    settings.spectrumAverageSeconds = (double) state.getProperty ("specAverage", 0.0);
+    settings.spectrumSmoothing = juce::jlimit (0.0f, 1.0f, (float) state.getProperty ("specSmoothing", 0.0f));
+    settings.spectrumAverageFrozen = false;
+    applySpectrumAverage();
+    settings.loudnessStandard = juce::jlimit (0, (int) std::size (am::loudnessStandards) - 1, (int) state.getProperty ("standard", 2));
+    settings.loudnessTarget = settings.standard().target;
+    settings.meterStandard = (am::MeterStandard) juce::jlimit (0, (int) am::MeterStandard::numStandards - 1,
+                                                               (int) state.getProperty ("meterStandard", 0));
+    settings.focusedInstanceId = state.getProperty ("focused").toString();
+
+    settings.viewOverrides.clear();
+
+    for (const auto& o : state.getChildWithName ("Overrides"))
+        settings.viewOverrides[o.getProperty ("id").toString()] = juce::jlimit (0, numModes - 1, (int) o.getProperty ("view"));
+
+    settings.hiddenSources.clear();
+
+    for (const auto& h : state.getChildWithName ("Hidden"))
+        settings.hiddenSources.insert (h.getProperty ("id").toString());
+
+    settings.sourceOrder.clear();
+
+    for (const auto& o : state.getChildWithName ("Order"))
+        settings.sourceOrder.push_back (o.getProperty ("id").toString());
+
+    settings.groups.clear();
+    settings.sourceGroups.clear();
+
+    for (const auto& gr : state.getChildWithName ("Groups"))
+    {
+        settings.groups.push_back ({ gr.getProperty ("id").toString(), gr.getProperty ("name").toString(),
+                                     (bool) gr.getProperty ("collapsed", false) });
+
+        for (const auto& m : gr)
+            settings.sourceGroups[m.getProperty ("id").toString()] = settings.groups.back().id;
+    }
+}
+
+juce::ValueTree MonitorProcessor::captureLayout() const
+{
+    juce::ValueTree view ("View");
+    writeViewState (view);
+    return view;
+}
+
+void MonitorProcessor::applyLayout (const juce::ValueTree& view)
+{
+    readViewState (view);
+
+    if (auto* editor = dynamic_cast<MonitorEditor*> (getActiveEditor()))
+        editor->settingsChanged();
+}
+
+//==============================================================================
+void MonitorProcessor::getStateInformation (juce::MemoryBlock& dest)
+{
+    juce::ValueTree state ("AMMonitor");
+    state.setProperty ("version", 2, nullptr);
+    writeViewState (state);
+
+    state.setProperty ("syncPlayback", settings.syncToPlayback, nullptr);
+    state.setProperty ("allProjects", settings.showAllProjects, nullptr);
+    state.setProperty ("resetOnPlay", resetOnPlay.load(), nullptr);
+    state.setProperty ("width", settings.editorWidth, nullptr);
+    state.setProperty ("height", settings.editorHeight, nullptr);
 
     juce::ValueTree virtuals ("Virtuals");
 
@@ -158,8 +269,8 @@ void MonitorProcessor::getStateInformation (juce::MemoryBlock& dest)
         r.setProperty ("id", ref.id, nullptr);
         r.setProperty ("name", ref.name, nullptr);
         r.setProperty ("binHz", ref.binHz, nullptr);
-        juce::MemoryBlock data (ref.db.data(), ref.db.size() * sizeof (float));
-        r.setProperty ("data", data.toBase64Encoding(), nullptr);
+        juce::MemoryBlock blob (ref.db.data(), ref.db.size() * sizeof (float));
+        r.setProperty ("data", blob.toBase64Encoding(), nullptr);
         refs.appendChild (r, nullptr);
     }
 
@@ -180,6 +291,18 @@ void MonitorProcessor::getStateInformation (juce::MemoryBlock& dest)
 
     state.appendChild (overlays, nullptr);
 
+    juce::ValueTree layouts ("Layouts");
+
+    for (const auto& layout : settings.layouts)
+    {
+        juce::ValueTree l ("Layout");
+        l.setProperty ("name", layout.name, nullptr);
+        l.appendChild (layout.view.createCopy(), nullptr);
+        layouts.appendChild (l, nullptr);
+    }
+
+    state.appendChild (layouts, nullptr);
+
     juce::MemoryOutputStream out (dest, false);
     state.writeToStream (out);
 }
@@ -191,43 +314,14 @@ void MonitorProcessor::setStateInformation (const void* data, int size)
     if (! state.hasType ("AMMonitor"))
         return;
 
-    const int numModes = (int) am::ViewMode::numModes;
-    settings.viewMode = (am::ViewMode) juce::jlimit (0, numModes - 1, (int) state.getProperty ("viewMode", 0));
-    auto& view = settings.sharedView;
-    view = {};
-    view.spanSeconds = juce::jlimit (am::TimeView::kMinSpan, am::TimeView::kMaxSpan, (double) state.getProperty ("span", am::TimeView::kDefaultSpan));
-    view.waveGain = juce::jlimit (1.0f, am::TimeView::kMaxWaveGain, (float) state.getProperty ("waveGain", 1.0f));
-    view.loudRange = juce::jlimit (am::TimeView::kMinLoudRange, am::TimeView::kMaxLoudRange, (float) state.getProperty ("loudRange", 48.0f));
-    view.loudTop = (float) state.getProperty ("loudTop", 0.0f);
-    view.clampLoudness();
-    settings.linkViews = (bool) state.getProperty ("linkViews", true);
-    settings.sidebarVisible = (bool) state.getProperty ("sidebar", true);
+    readViewState (state);
+
     settings.syncToPlayback = (bool) state.getProperty ("syncPlayback", true);
     settings.showAllProjects = (bool) state.getProperty ("allProjects", false);
     applyProjectScope();
-    settings.spectrumTilt = (float) state.getProperty ("tilt", 0.0f);
-    settings.spectrumAverageSeconds = (double) state.getProperty ("specAverage", 0.0);
-    settings.spectrumSmoothing = juce::jlimit (0.0f, 1.0f, (float) state.getProperty ("specSmoothing", 0.0f));
-    settings.spectrumAverageFrozen = false;
-    applySpectrumAverage();
-    settings.loudnessStandard = juce::jlimit (0, (int) std::size (am::loudnessStandards) - 1, (int) state.getProperty ("standard", 2));
-    settings.loudnessTarget = settings.standard().target;
-    settings.meterStandard = (am::MeterStandard) juce::jlimit (0, (int) am::MeterStandard::numStandards - 1,
-                                                               (int) state.getProperty ("meterStandard", 0));
     settings.editorWidth = (int) state.getProperty ("width", 1320);
     settings.editorHeight = (int) state.getProperty ("height", 800);
-    settings.focusedInstanceId = state.getProperty ("focused").toString();
     resetOnPlay = (bool) state.getProperty ("resetOnPlay", false);
-
-    settings.viewOverrides.clear();
-
-    for (const auto& o : state.getChildWithName ("Overrides"))
-        settings.viewOverrides[o.getProperty ("id").toString()] = juce::jlimit (0, numModes - 1, (int) o.getProperty ("view"));
-
-    settings.hiddenSources.clear();
-
-    for (const auto& h : state.getChildWithName ("Hidden"))
-        settings.hiddenSources.insert (h.getProperty ("id").toString());
 
     settings.virtualSources.clear();
 
@@ -273,6 +367,12 @@ void MonitorProcessor::setStateInformation (const void* data, int size)
 
     for (const auto& o : state.getChildWithName ("Overlays"))
         settings.spectrumOverlays[o.getProperty ("tile").toString()].insert (o.getProperty ("source").toString());
+
+    settings.layouts.clear();
+
+    for (const auto& l : state.getChildWithName ("Layouts"))
+        if (const auto view = l.getChildWithName ("View"); view.isValid())
+            settings.layouts.push_back ({ l.getProperty ("name").toString(), view.createCopy() });
 
     if (auto* editor = dynamic_cast<MonitorEditor*> (getActiveEditor()))
         editor->settingsChanged();

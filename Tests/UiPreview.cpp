@@ -1,6 +1,7 @@
 // Renders the AM Monitor editor offscreen with a few simulated relays and saves
 // one PNG per view mode. Usage: AMPreview <output-dir>
 
+#include <array>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "Monitor/MonitorProcessor.h"
 #include "Monitor/MonitorEditor.h"
@@ -12,7 +13,7 @@ namespace
     /** Simulated relay: synthesises a test signal in real time and writes it to the bus. */
     struct FakeRelay
     {
-        enum Kind { kickBass, vocal, pinkMix, pad, quietVocal };
+        enum Kind { kickBass, vocal, pinkMix, pad, quietVocal, roomMics };
 
         FakeRelay (const juce::String& label, Kind k, int channels, juce::uint32 colour)
             : kind (k), numChannels (channels), id (juce::Uuid().toDashedString())
@@ -64,6 +65,16 @@ namespace
                         b = pink (wr, pr) * 0.12f;
                         break;
                     }
+                    case roomMics:
+                    {
+                        // decaying noise bursts; R = L inverted and 30 samples late (phase view test)
+                        const double beat = std::fmod (s, 0.375);
+                        const float x = (rng.nextFloat() * 2.0f - 1.0f) * (float) std::exp (-beat * 9.0) * 0.4f;
+                        delay[(size_t) (t % 64)] = x;
+                        a = x;
+                        b = -delay[(size_t) ((t - 30 + 64) % 64)];
+                        break;
+                    }
                     case pad:
                     {
                         auto saw = [] (double ph) { return (float) (2.0 * (ph - std::floor (ph + 0.5))); };
@@ -100,6 +111,7 @@ namespace
         int startDelayTicks = 0;    // starts delivering late (alignment test)
         juce::Random rng { 42 };
         float pl[3] {}, pr[3] {};
+        std::array<float, 64> delay {};
         std::vector<float> l, r;
     };
 
@@ -143,6 +155,7 @@ int main (int argc, char** argv)
     auto* quiet  = feeder.relays.add (new FakeRelay ("Vocals",      FakeRelay::quietVocal, 1, 0xff3fa7d6));   // second tap on same track
     auto* mixBus = feeder.relays.add (new FakeRelay ("Mix Bus",     FakeRelay::pinkMix,  2, 0));
     auto* pad    = feeder.relays.add (new FakeRelay ("Synth Pad",   FakeRelay::pad,      2, 0xff9b59d0));
+    auto* room   = feeder.relays.add (new FakeRelay ("Room mics",   FakeRelay::roomMics, 2, 0xff4ce0d2));
 
     // polarity-inverted copy of "Vocals", starting 3 blocks late: summed with "Vocals" it
     // cancels only if the virtual mixer aligns them on the timeline (not on arrival)
@@ -314,6 +327,76 @@ int main (int argc, char** argv)
 
     dynamic_cast<MonitorEditor*> (editor.get())->openVirtualPanel (drums.id, {});
     save ("virtual_panel");
+    dynamic_cast<MonitorEditor*> (editor.get())->settingsChanged();   // (panel stays open; reopen editor state below)
+
+    // --- new views ---------------------------------------------------------------
+    auto* mon = dynamic_cast<MonitorEditor*> (editor.get());
+    const auto apply = [&] { mon->settingsChanged(); };
+
+    editor.reset();   // closes the virtual panel
+    editor.reset (monitor.createEditor());
+    editor->setSize (1320, 800);
+    mon = dynamic_cast<MonitorEditor*> (editor.get());
+    pump (600);
+
+    settings.hiddenSources = { mixBus->id, quiet->id };
+    settings.viewOverrides.clear();
+    settings.viewMode = ViewMode::spectrogram;
+    settings.sharedView.resetZoom();
+    apply();
+    save ("view_spectrogram");
+
+    settings.viewMode = ViewMode::phase;
+    apply();
+    pump (2500);   // phase analysis starts on demand
+    save ("view_phase");
+
+    for (auto st : { MeterStandard::vu, MeterStandard::ppmBbc, MeterStandard::k20 })
+    {
+        settings.viewMode = ViewMode::meters;
+        settings.meterStandard = st;
+        apply();
+        save ("meters_" + juce::String ((int) st));
+    }
+
+    settings.meterStandard = MeterStandard::digital;
+
+    // groups + loudness compliance
+    settings.groups = { { "g-drums", "Drums", false }, { "g-vox", "Vocals", false } };
+    settings.sourceGroups = { { kick->id, "g-drums" }, { room->id, "g-drums" }, { vocals->id, "g-vox" }, { inverted->id, "g-vox" } };
+    settings.viewMode = ViewMode::loudness;
+    settings.loudnessStandard = 2;
+    apply();
+    save ("groups_loudness");
+
+    // spectrum: reference (captured from the pad's average) + overlay + difference
+    settings.viewMode = ViewMode::spectrum;
+    settings.spectrumAverageSeconds = -1.0;
+    settings.spectrumSmoothing = 1.0f / 6.0f;
+    monitor.applySpectrumAverage();
+    apply();
+    pump (3000);
+
+    for (auto& a : monitor.getEngine().getAnalyzers())
+    {
+        SourceSnapshot s;
+        a->getSnapshot (s, SourceSnapshot::spectrum);
+
+        if (s.instanceId == pad->id && ! s.spectrumAvgDb.empty())
+            settings.spectrumReferences.push_back ({ "ref-1", "Pad reference", s.spectrumAvgBinHz, s.spectrumAvgDb });
+    }
+
+    settings.activeReference = "ref-1";
+    settings.spectrumOverlays[kick->id] = { vocals->id, room->id };
+    apply();
+    save ("spectrum_reference_overlay");
+
+    settings.spectrumDifference = true;
+    apply();
+    save ("spectrum_difference");
+
+    mon->keyPressed (juce::KeyPress ('?'));
+    save ("help_overlay");
 
     feeder.stopThread (1000);
     editor.reset();
