@@ -21,7 +21,7 @@ jobs:
             pluginval: ./pluginval.app/Contents/MacOS/pluginval
           - name: Windows
             os: windows-latest
-            generator: -G "Visual Studio 17 2022" -A x64
+            generator: -A x64   # newest Visual Studio on the runner
             exe: .exe
             pluginval_zip: pluginval_Windows.zip
             pluginval: ./pluginval.exe
