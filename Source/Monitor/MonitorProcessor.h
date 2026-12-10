@@ -9,22 +9,73 @@
 
 namespace am
 {
-    enum class ViewMode : int { meters = 0, waveform, spectrum, loudness, scope, numModes };
+    // Values are saved with projects: only ever append new modes.
+    enum class ViewMode : int { meters = 0, waveform, spectrum, loudness, scope, spectrogram, phase, numModes };
+
+    /** Order of the view buttons / menus. */
+    inline constexpr ViewMode viewDisplayOrder[] = { ViewMode::meters, ViewMode::waveform, ViewMode::spectrum,
+                                                     ViewMode::spectrogram, ViewMode::loudness, ViewMode::scope,
+                                                     ViewMode::phase };
 
     inline juce::String viewModeName (ViewMode m)
     {
         switch (m)
         {
-            case ViewMode::meters:   return "Meters";
-            case ViewMode::waveform: return "Waveform";
-            case ViewMode::spectrum: return "Spectrum";
-            case ViewMode::loudness: return "Loudness";
-            case ViewMode::scope:    return "Vectorscope";
-            case ViewMode::numModes: break;
+            case ViewMode::meters:      return "Meters";
+            case ViewMode::waveform:    return "Waveform";
+            case ViewMode::spectrum:    return "Spectrum";
+            case ViewMode::loudness:    return "Loudness";
+            case ViewMode::scope:       return "Vectorscope";
+            case ViewMode::spectrogram: return "Spectrogram";
+            case ViewMode::phase:       return "Phase";
+            case ViewMode::numModes:    break;
         }
 
         return {};
     }
+
+    /** Delivery loudness standards: integrated target +- tolerance, true-peak ceiling. */
+    struct LoudnessStandard
+    {
+        const char* name;
+        float target, tolerance, maxTruePeak;
+    };
+
+    inline constexpr LoudnessStandard loudnessStandards[] = {
+        { "EBU R128",          -23.0f, 0.5f, -1.0f },
+        { "ATSC A/85",         -24.0f, 2.0f, -2.0f },
+        { "Streaming (-14)",   -14.0f, 1.0f, -1.0f },
+        { "Apple / Podcast",   -16.0f, 1.0f, -1.0f },
+    };
+
+    /** Meter scales / ballistics for the Meters view. */
+    enum class MeterStandard : int { digital = 0, vu, ppmEbu, ppmBbc, ppmDin, k20, k14, k12, numStandards };
+
+    inline juce::String meterStandardName (MeterStandard m)
+    {
+        switch (m)
+        {
+            case MeterStandard::digital: return "Digital peak / RMS";
+            case MeterStandard::vu:      return "VU (0 VU = -18 dBFS)";
+            case MeterStandard::ppmEbu:  return "PPM EBU (Type IIb)";
+            case MeterStandard::ppmBbc:  return "PPM BBC (Type IIa)";
+            case MeterStandard::ppmDin:  return "PPM DIN (Type I)";
+            case MeterStandard::k20:     return "K-20";
+            case MeterStandard::k14:     return "K-14";
+            case MeterStandard::k12:     return "K-12";
+            case MeterStandard::numStandards: break;
+        }
+
+        return {};
+    }
+
+    /** A captured average spectrum used as a reference curve. */
+    struct SpectrumReference
+    {
+        juce::String id, name;
+        double binHz = 0.0;
+        std::vector<float> db;
+    };
 
     /** UI settings persisted with the project (message thread only, except resetOnPlay). */
     struct MonitorSettings
@@ -34,7 +85,14 @@ namespace am
         double spectrumAverageSeconds = 0.0;   // 0 = off, < 0 = cumulative since reset
         bool spectrumAverageFrozen = false;    // not persisted
         float spectrumSmoothing = 0.0f;        // fractional-octave smoothing width (0 = off)
-        float loudnessTarget = -14.0f;    // LUFS
+        float loudnessTarget = -14.0f;    // LUFS (follows loudnessStandard)
+        int loudnessStandard = 2;         // index into loudnessStandards
+        MeterStandard meterStandard = MeterStandard::digital;
+
+        const LoudnessStandard& standard() const
+        {
+            return loudnessStandards[(size_t) juce::jlimit (0, (int) std::size (loudnessStandards) - 1, loudnessStandard)];
+        }
         int editorWidth = 1320, editorHeight = 800;
         juce::String focusedInstanceId;
         std::map<juce::String, int> viewOverrides;   // instanceId -> ViewMode
@@ -46,6 +104,11 @@ namespace am
         bool sidebarVisible = true;
 
         std::vector<VirtualSourceDef> virtualSources; // sums of relays, analysed like relays
+
+        std::vector<SpectrumReference> spectrumReferences;
+        juce::String activeReference;     // id, empty = none
+        bool spectrumDifference = false;  // plot curves relative to the active reference
+        std::map<juce::String, std::set<juce::String>> spectrumOverlays;   // tile id -> overlaid source ids
 
         bool syncToPlayback = true;       // REAPER: show what is being heard, not what is rendered ahead
         bool showAllProjects = false;     // also show relays of other projects / REAPER instances

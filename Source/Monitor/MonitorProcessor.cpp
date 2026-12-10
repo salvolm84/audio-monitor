@@ -96,6 +96,8 @@ void MonitorProcessor::getStateInformation (juce::MemoryBlock& dest)
     state.setProperty ("specAverage", settings.spectrumAverageSeconds, nullptr);
     state.setProperty ("specSmoothing", settings.spectrumSmoothing, nullptr);
     state.setProperty ("target", settings.loudnessTarget, nullptr);
+    state.setProperty ("standard", settings.loudnessStandard, nullptr);
+    state.setProperty ("meterStandard", (int) settings.meterStandard, nullptr);
     state.setProperty ("resetOnPlay", resetOnPlay.load(), nullptr);
     state.setProperty ("width", settings.editorWidth, nullptr);
     state.setProperty ("height", settings.editorHeight, nullptr);
@@ -146,6 +148,38 @@ void MonitorProcessor::getStateInformation (juce::MemoryBlock& dest)
 
     state.appendChild (virtuals, nullptr);
 
+    juce::ValueTree refs ("References");
+    refs.setProperty ("active", settings.activeReference, nullptr);
+    refs.setProperty ("difference", settings.spectrumDifference, nullptr);
+
+    for (const auto& ref : settings.spectrumReferences)
+    {
+        juce::ValueTree r ("Reference");
+        r.setProperty ("id", ref.id, nullptr);
+        r.setProperty ("name", ref.name, nullptr);
+        r.setProperty ("binHz", ref.binHz, nullptr);
+        juce::MemoryBlock data (ref.db.data(), ref.db.size() * sizeof (float));
+        r.setProperty ("data", data.toBase64Encoding(), nullptr);
+        refs.appendChild (r, nullptr);
+    }
+
+    state.appendChild (refs, nullptr);
+
+    juce::ValueTree overlays ("Overlays");
+
+    for (const auto& [tileId, ids] : settings.spectrumOverlays)
+    {
+        for (const auto& id : ids)
+        {
+            juce::ValueTree o ("Overlay");
+            o.setProperty ("tile", tileId, nullptr);
+            o.setProperty ("source", id, nullptr);
+            overlays.appendChild (o, nullptr);
+        }
+    }
+
+    state.appendChild (overlays, nullptr);
+
     juce::MemoryOutputStream out (dest, false);
     state.writeToStream (out);
 }
@@ -176,7 +210,10 @@ void MonitorProcessor::setStateInformation (const void* data, int size)
     settings.spectrumSmoothing = juce::jlimit (0.0f, 1.0f, (float) state.getProperty ("specSmoothing", 0.0f));
     settings.spectrumAverageFrozen = false;
     applySpectrumAverage();
-    settings.loudnessTarget = (float) state.getProperty ("target", -14.0f);
+    settings.loudnessStandard = juce::jlimit (0, (int) std::size (am::loudnessStandards) - 1, (int) state.getProperty ("standard", 2));
+    settings.loudnessTarget = settings.standard().target;
+    settings.meterStandard = (am::MeterStandard) juce::jlimit (0, (int) am::MeterStandard::numStandards - 1,
+                                                               (int) state.getProperty ("meterStandard", 0));
     settings.editorWidth = (int) state.getProperty ("width", 1320);
     settings.editorHeight = (int) state.getProperty ("height", 800);
     settings.focusedInstanceId = state.getProperty ("focused").toString();
@@ -209,6 +246,33 @@ void MonitorProcessor::setStateInformation (const void* data, int size)
     }
 
     applyVirtualSources();
+
+    const auto refs = state.getChildWithName ("References");
+    settings.spectrumReferences.clear();
+    settings.activeReference = refs.getProperty ("active").toString();
+    settings.spectrumDifference = (bool) refs.getProperty ("difference", false);
+
+    for (const auto& r : refs)
+    {
+        am::SpectrumReference ref;
+        ref.id = r.getProperty ("id").toString();
+        ref.name = r.getProperty ("name").toString();
+        ref.binHz = (double) r.getProperty ("binHz", 0.0);
+
+        juce::MemoryBlock blob;
+
+        if (blob.fromBase64Encoding (r.getProperty ("data").toString()) && blob.getSize() >= sizeof (float) * 2 && ref.binHz > 0.0)
+        {
+            ref.db.resize (blob.getSize() / sizeof (float));
+            std::memcpy (ref.db.data(), blob.getData(), ref.db.size() * sizeof (float));
+            settings.spectrumReferences.push_back (std::move (ref));
+        }
+    }
+
+    settings.spectrumOverlays.clear();
+
+    for (const auto& o : state.getChildWithName ("Overlays"))
+        settings.spectrumOverlays[o.getProperty ("tile").toString()].insert (o.getProperty ("source").toString());
 
     if (auto* editor = dynamic_cast<MonitorEditor*> (getActiveEditor()))
         editor->settingsChanged();

@@ -7,7 +7,6 @@ namespace
     constexpr float kTilts[]   = { 0.0f, 3.0f, 4.5f };
     constexpr float kAverages[] = { 0.0f, 1.0f, 3.0f, 10.0f, 30.0f, 60.0f, 180.0f, -1.0f };   // -1 = since reset
     constexpr float kSmoothings[] = { 0.0f, 1.0f / 12.0f, 1.0f / 6.0f, 1.0f / 3.0f };
-    constexpr float kTargets[] = { -23.0f, -16.0f, -14.0f };
     constexpr int kTopBarHeight = 44, kTimeBarHeight = 32, kSidebarWidth = 220;
 
     template <size_t N>
@@ -38,18 +37,22 @@ MonitorEditor::MonitorEditor (MonitorProcessor& p)
     };
     addAndMakeVisible (sidebarButton);
 
-    for (int m = 0; m < (int) ViewMode::numModes; ++m)
+    const int numViews = (int) std::size (viewDisplayOrder);
+
+    for (int i = 0; i < numViews; ++i)
     {
-        auto* b = viewButtons.add (new juce::TextButton (viewModeName ((ViewMode) m)));
+        const auto mode = viewDisplayOrder[i];
+        auto* b = viewButtons.add (new juce::TextButton (mode == ViewMode::scope ? juce::String ("Scope") : viewModeName (mode)));
         b->setClickingTogglesState (true);
         b->setRadioGroupId (1001);
-        b->setConnectedEdges ((m > 0 ? juce::Button::ConnectedOnLeft : 0)
-                              | (m < (int) ViewMode::numModes - 1 ? juce::Button::ConnectedOnRight : 0));
-        b->onClick = [this, m]
+        b->setTooltip (viewModeName (mode));
+        b->setConnectedEdges ((i > 0 ? juce::Button::ConnectedOnLeft : 0)
+                              | (i < numViews - 1 ? juce::Button::ConnectedOnRight : 0));
+        b->onClick = [this, b, mode]
         {
-            if (viewButtons[m]->getToggleState())
+            if (b->getToggleState())
             {
-                monitor.getSettings().viewMode = (ViewMode) m;
+                monitor.getSettings().viewMode = mode;
 
                 for (auto& t : tiles)
                     t->refresh (t->isVisible());
@@ -106,12 +109,32 @@ MonitorEditor::MonitorEditor (MonitorProcessor& p)
     smoothingBox.onChange = [this] { monitor.getSettings().spectrumSmoothing = kSmoothings[juce::jmax (0, smoothingBox.getSelectedItemIndex())]; };
     addAndMakeVisible (smoothingBox);
 
-    targetBox.addItem ("Target -23 LUFS", 1);
-    targetBox.addItem ("Target -16 LUFS", 2);
-    targetBox.addItem ("Target -14 LUFS", 3);
-    targetBox.setTooltip ("Loudness target used for colouring and reference lines");
-    targetBox.onChange = [this] { monitor.getSettings().loudnessTarget = kTargets[juce::jmax (0, targetBox.getSelectedItemIndex())]; };
+    for (int i = 0; i < (int) std::size (loudnessStandards); ++i)
+    {
+        const auto& st = loudnessStandards[i];
+        targetBox.addItem (juce::String (st.name) + "  (" + juce::String (st.target, 0) + ")", i + 1);
+    }
+
+    targetBox.setTooltip ("Delivery standard: loudness target, tolerance and true-peak ceiling used for colouring, "
+                          "reference lines and PASS / FAIL");
+    targetBox.onChange = [this]
+    {
+        auto& s = monitor.getSettings();
+        s.loudnessStandard = juce::jmax (0, targetBox.getSelectedItemIndex());
+        s.loudnessTarget = s.standard().target;
+    };
     addAndMakeVisible (targetBox);
+
+    for (int i = 0; i < (int) MeterStandard::numStandards; ++i)
+        meterBox.addItem (meterStandardName ((MeterStandard) i), i + 1);
+
+    meterBox.setTooltip ("Scale and ballistics of the Meters view");
+    meterBox.onChange = [this] { monitor.getSettings().meterStandard = (MeterStandard) juce::jmax (0, meterBox.getSelectedItemIndex()); };
+    addAndMakeVisible (meterBox);
+
+    moreButton.setTooltip ("Export loudness reports, layouts, help");
+    moreButton.onClick = [this] { showMoreMenu(); };
+    addAndMakeVisible (moreButton);
 
     resetButton.setTooltip ("Reset integrated loudness, LRA, true-peak and clip indicators of all sources");
     resetButton.onClick = [this] { monitor.getEngine().requestResetAll(); };
@@ -233,8 +256,9 @@ void MonitorEditor::updateControlsFromSettings()
 {
     const auto& s = monitor.getSettings();
 
-    if (auto* b = viewButtons[(int) s.viewMode])
-        b->setToggleState (true, juce::dontSendNotification);
+    for (int i = 0; i < (int) std::size (viewDisplayOrder); ++i)
+        if (viewDisplayOrder[i] == s.viewMode)
+            viewButtons[i]->setToggleState (true, juce::dontSendNotification);
 
     tiltBox.setSelectedItemIndex (indexOfClosest (kTilts, s.spectrumTilt), juce::dontSendNotification);
     averageBox.setSelectedItemIndex (indexOfClosest (kAverages, (float) s.spectrumAverageSeconds), juce::dontSendNotification);
@@ -244,7 +268,8 @@ void MonitorEditor::updateControlsFromSettings()
     const bool averaging = std::abs (s.spectrumAverageSeconds) > 0.0;
     holdAverageButton.setEnabled (averaging);
     resetAverageButton.setEnabled (averaging);
-    targetBox.setSelectedItemIndex (indexOfClosest (kTargets, s.loudnessTarget), juce::dontSendNotification);
+    targetBox.setSelectedItemIndex (s.loudnessStandard, juce::dontSendNotification);
+    meterBox.setSelectedItemIndex ((int) s.meterStandard, juce::dontSendNotification);
     resetOnPlayToggle.setToggleState (monitor.getResetOnPlay(), juce::dontSendNotification);
     sidebarButton.setToggleState (s.sidebarVisible, juce::dontSendNotification);
     linkToggle.setToggleState (s.linkViews, juce::dontSendNotification);
@@ -364,6 +389,23 @@ void MonitorEditor::syncTiles()
             tile->onEditVirtual = [this] (const juce::String& id) { openVirtualPanel (id, {}); };
             tile->onDeleteVirtual = [this] (const juce::String& id) { deleteVirtual (id); };
             tile->onNewVirtual = [this] (const juce::String& id) { openVirtualPanel ({}, id); };
+            tile->findAnalyzer = [this] (const juce::String& id) -> std::shared_ptr<SourceAnalyzer>
+            {
+                for (auto& t : tiles)
+                    if (t->getSnapshot().instanceId == id)
+                        return t->getAnalyzer();
+
+                return nullptr;
+            };
+            tile->listSources = [this]
+            {
+                std::vector<std::pair<juce::String, juce::String>> list;
+
+                for (auto& t : tiles)
+                    list.push_back ({ t->getSnapshot().instanceId, t->getDisplayName() });
+
+                return list;
+            };
             tile->onTimeViewChanged = [this]
             {
                 if (monitor.getSettings().linkViews)
@@ -631,16 +673,18 @@ void MonitorEditor::resized()
     bar.removeFromLeft (120);   // title
     bar.removeFromRight (80);   // source count
 
-    const int viewWidth = juce::jlimit (72, 96, (bar.getWidth() - 460) / 5);
+    const int viewWidth = juce::jlimit (60, 92, (bar.getWidth() - 400) / viewButtons.size());
 
     for (auto* b : viewButtons)
         b->setBounds (bar.removeFromLeft (viewWidth));
 
     bar.removeFromLeft (12);
 
-    targetBox.setBounds (bar.removeFromLeft (juce::jlimit (110, 132, bar.getWidth() - 200)));
-    bar.removeFromLeft (12);
-    resetButton.setBounds (bar.removeFromLeft (60));
+    targetBox.setBounds (bar.removeFromLeft (juce::jlimit (120, 176, bar.getWidth() - 260)));
+    bar.removeFromLeft (10);
+    resetButton.setBounds (bar.removeFromLeft (56));
+    bar.removeFromLeft (6);
+    moreButton.setBounds (bar.removeFromLeft (56));
     bar.removeFromLeft (8);
     resetOnPlayToggle.setBounds (bar.removeFromLeft (juce::jmin (120, bar.getWidth())));
 
@@ -664,12 +708,73 @@ void MonitorEditor::resized()
     smoothingBox.setBounds (tb.removeFromLeft (124));
     tb.removeFromLeft (6);
     tiltBox.setBounds (tb.removeFromLeft (118));
+    tb.removeFromLeft (16);
+    meterBox.setBounds (tb.removeFromLeft (juce::jlimit (0, 176, tb.getWidth())));
 
     if (virtualPanel != nullptr)
         virtualPanel->setBounds (getLocalBounds());
 
     layoutTiles();
     repaint();
+}
+
+//==============================================================================
+std::vector<ReportSource> MonitorEditor::reportSources() const
+{
+    std::vector<ReportSource> list;
+
+    for (auto& t : tiles)
+        list.push_back ({ t->getDisplayName(), t->getAnalyzer() });
+
+    return list;
+}
+
+void MonitorEditor::saveTextFile (const juce::String& title, const juce::String& defaultName, std::function<juce::String()> makeText)
+{
+    const auto start = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile (defaultName);
+    fileChooser = std::make_unique<juce::FileChooser> (title, start, "*.csv");
+
+    fileChooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
+                                | juce::FileBrowserComponent::warnAboutOverwriting,
+                              [makeText] (const juce::FileChooser& chooser)
+    {
+        auto file = chooser.getResult();
+
+        if (file == juce::File())
+            return;
+
+        if (! file.hasFileExtension ("csv"))
+            file = file.withFileExtension ("csv");
+
+        if (! file.replaceWithText (makeText()))
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Export failed",
+                                                    "Could not write " + file.getFullPathName());
+    });
+}
+
+void MonitorEditor::showMoreMenu()
+{
+    const auto stamp = juce::Time::getCurrentTime().formatted ("%Y-%m-%d %H%M");
+
+    juce::PopupMenu exportMenu;
+    exportMenu.addItem ("Copy loudness report (paste into a spreadsheet)", [this]
+    {
+        juce::SystemClipboard::copyTextToClipboard (buildLoudnessReport (reportSources(), monitor.getSettings().standard(), '\t'));
+    });
+    exportMenu.addItem ("Save loudness report (CSV)...", [this, stamp]
+    {
+        saveTextFile ("Save loudness report", "Loudness report " + stamp + ".csv",
+                      [this] { return buildLoudnessReport (reportSources(), monitor.getSettings().standard(), ','); });
+    });
+    exportMenu.addItem ("Save loudness history, 10 Hz (CSV)...", [this, stamp]
+    {
+        saveTextFile ("Save loudness history", "Loudness history " + stamp + ".csv",
+                      [this] { return buildLoudnessHistory (reportSources(), ','); });
+    });
+
+    juce::PopupMenu menu;
+    menu.addSubMenu ("Export", exportMenu, ! tiles.empty());
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&moreButton));
 }
 
 //==============================================================================

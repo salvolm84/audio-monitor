@@ -3,6 +3,7 @@
 #include "SourceTile.h"
 #include "SourceSidebar.h"
 #include "VirtualTrackPanel.h"
+#include "LoudnessReport.h"
 #include "Shared/Theme.h"
 
 class MonitorEditor final : public juce::AudioProcessorEditor,
@@ -40,13 +41,20 @@ private:
     void deleteVirtual (const juce::String& id);
     void showSourceMenu (const juce::String& id, bool isVirtual);
 
+    // export / menu
+    void showMoreMenu();
+    std::vector<am::ReportSource> reportSources() const;
+    void saveTextFile (const juce::String& title, const juce::String& defaultName, std::function<juce::String()> makeText);
+
     MonitorProcessor& monitor;
     am::theme::LookAndFeel lnf;
 
     // top bar
     juce::TextButton sidebarButton { "Sources" };
     juce::OwnedArray<juce::TextButton> viewButtons;
-    juce::ComboBox tiltBox, targetBox;
+    juce::ComboBox tiltBox, targetBox, meterBox;
+    juce::TextButton moreButton { "More" };
+    std::unique_ptr<juce::FileChooser> fileChooser;
     juce::TextButton resetButton { "Reset" };
     juce::ToggleButton resetOnPlayToggle { "Reset on play" };
 

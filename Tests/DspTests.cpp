@@ -8,6 +8,7 @@
 #include "Shared/SharedBus.h"
 #include "Monitor/SourceAnalyzer.h"
 #include "Monitor/VirtualMixer.h"
+#include "Monitor/Dsp/PhaseCorrelator.h"
 
 #include <cstdio>
 #include <vector>
@@ -430,6 +431,99 @@ int main()
             expectTrue ("stalled member: mix continues within the lead limit",
                         produced > 200 * 512 - (juce::int64) (VirtualMixer::kMaxLeadSeconds * sr) && produced < 200 * 512);
         }
+    }
+
+    // --- phase / delay between two sources
+    {
+        const auto run = [] (int delay, float polarity, bool lowpass)
+        {
+            dsp::PhaseCorrelator pc;
+            pc.prepare (48000.0);
+            juce::Random rng (7);
+            std::vector<float> src (48000 * 3 + 1000), a (480), b (480);
+            float lp = 0.0f;
+
+            for (auto& x : src)
+            {
+                const float w = rng.nextFloat() * 2.0f - 1.0f;
+                lp += 0.05f * (w - lp);                  // ~400 Hz one-pole: hard case for plain xcorr
+                x = lowpass ? lp * 4.0f : w * 0.3f;
+            }
+
+            for (int pos = 500; pos + 480 + 500 < (int) src.size(); pos += 480)
+            {
+                for (int i = 0; i < 480; ++i)
+                {
+                    a[(size_t) i] = src[(size_t) (pos + i)];
+                    b[(size_t) i] = polarity * src[(size_t) (pos + i - delay)];   // B lags A by 'delay'
+                }
+
+                pc.push (a.data(), b.data(), 480);
+                pc.compute();
+            }
+
+            return pc.getResult();
+        };
+
+        const auto r1 = run (37, 1.0f, false);
+        expectNear ("delay of B behind A (white noise, samples)", r1.delaySamples, 37.0, 0.25);
+        expectTrue ("in-phase correlation is strong and positive", r1.valid && r1.coefficient > 0.9f);
+
+        const auto r2 = run (-12, -1.0f, true);
+        expectNear ("B ahead of A (lowpassed noise, samples)", r2.delaySamples, -12.0, 0.25);
+        expectTrue ("polarity inversion detected", r2.coefficient < -0.9f);
+    }
+
+    // --- broadcast meter ballistics (VU, PPM Type II / Type I)
+    {
+        const auto feed = [] (SourceAnalyzer& an, double amplitude, double seconds, juce::int64& now, float* maxPpm2, float* maxPpm1)
+        {
+            std::vector<float> l (48), r (48);
+            const float* chans[2] = { l.data(), r.data() };
+            static double phase = 0.0;
+
+            for (int block = 0; block < juce::roundToInt (seconds * 1000.0); ++block)   // 1 ms blocks
+            {
+                for (int i = 0; i < 48; ++i)
+                {
+                    l[(size_t) i] = r[(size_t) i] = (float) (amplitude * std::sin (phase));
+                    phase += 2.0 * juce::MathConstants<double>::pi * 1000.0 / 48000.0;
+                }
+
+                an.process (chans, 2, 48);
+                an.update (now += 1);
+
+                SourceSnapshot snap;
+                an.getSnapshot (snap, 0);
+
+                if (maxPpm2 != nullptr) *maxPpm2 = juce::jmax (*maxPpm2, snap.ppm2Db[0]);
+                if (maxPpm1 != nullptr) *maxPpm1 = juce::jmax (*maxPpm1, snap.ppm1Db[0]);
+            }
+        };
+
+        const double amp = std::pow (10.0, -15.0 / 20.0);   // sine peak -15 dBFS = RMS -18 dBFS
+        juce::int64 now = 1000;
+
+        SourceAnalyzer steady (2, 1);
+        steady.setFormat (48000.0, 2);
+        feed (steady, amp, 2.0, now, nullptr, nullptr);
+        SourceSnapshot snap;
+        steady.getSnapshot (snap, 0);
+        expectNear ("VU reads sine RMS (-18 dBFS -> 0 VU)", snap.vuDb[0], -18.0, 0.3);
+        expectNear ("PPM Type II reads sine peak on steady tone", snap.ppm2Db[0], -15.0, 0.3);
+
+        SourceAnalyzer burst (3, 1);
+        burst.setFormat (48000.0, 2);
+        float max2 = -100.0f, max1 = -100.0f;
+        feed (burst, 0.0, 0.5, now, nullptr, nullptr);
+        feed (burst, amp, 0.010, now, &max2, nullptr);
+        expectNear ("PPM Type II: 10 ms burst reads ~4 dB low", max2 - (-15.0f), -4.0, 1.0);
+
+        SourceAnalyzer burst1 (4, 1);
+        burst1.setFormat (48000.0, 2);
+        feed (burst1, 0.0, 0.5, now, nullptr, nullptr);
+        feed (burst1, amp, 0.005, now, nullptr, &max1);
+        expectNear ("PPM Type I: 5 ms burst reads ~2 dB low", max1 - (-15.0f), -2.0, 1.0);
     }
 
     // --- shared bus round-trip

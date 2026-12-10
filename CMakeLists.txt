@@ -97,6 +97,8 @@ target_sources(AMMonitor PRIVATE
     Source/Monitor/Dsp/LoudnessMeter.cpp
     Source/Monitor/Dsp/TruePeakDetector.h
     Source/Monitor/Dsp/SpectrumAverager.h
+    Source/Monitor/Dsp/PhaseCorrelator.h
+    Source/Monitor/Dsp/PhaseCorrelator.cpp
     Source/Monitor/SourceAnalyzer.h
     Source/Monitor/SourceAnalyzer.cpp
     Source/Monitor/VirtualSource.h
@@ -113,6 +115,8 @@ target_sources(AMMonitor PRIVATE
     Source/Monitor/SourceSidebar.cpp
     Source/Monitor/VirtualTrackPanel.h
     Source/Monitor/VirtualTrackPanel.cpp
+    Source/Monitor/LoudnessReport.h
+    Source/Monitor/LoudnessReport.cpp
     Source/Monitor/MonitorEditor.h
     Source/Monitor/MonitorEditor.cpp)
 
@@ -127,6 +131,7 @@ if(AM_BUILD_TESTS)
     target_sources(AMTests PRIVATE
         Tests/DspTests.cpp
         Source/Monitor/Dsp/LoudnessMeter.cpp
+        Source/Monitor/Dsp/PhaseCorrelator.cpp
         Source/Monitor/SourceAnalyzer.cpp
         Source/Monitor/VirtualMixer.cpp
         Source/Shared/SharedMemoryRegion.cpp
@@ -142,6 +147,7 @@ if(AM_BUILD_TESTS)
         Tests/UiPreview.cpp
         ${AM_SHARED_SOURCES}
         Source/Monitor/Dsp/LoudnessMeter.cpp
+        Source/Monitor/Dsp/PhaseCorrelator.cpp
         Source/Monitor/SourceAnalyzer.cpp
         Source/Monitor/VirtualMixer.cpp
         Source/Monitor/AnalysisEngine.cpp
@@ -149,6 +155,7 @@ if(AM_BUILD_TESTS)
         Source/Monitor/SourceTile.cpp
         Source/Monitor/SourceSidebar.cpp
         Source/Monitor/VirtualTrackPanel.cpp
+        Source/Monitor/LoudnessReport.cpp
         Source/Monitor/MonitorEditor.cpp)
     target_include_directories(AMPreview PRIVATE Source)
     target_compile_definitions(AMPreview PRIVATE

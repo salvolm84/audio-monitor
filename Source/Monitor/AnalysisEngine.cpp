@@ -402,6 +402,16 @@ void AnalysisEngine::processVirtuals (juce::int64 now, const SpectrumAverageConf
                     segments.assign (1, { 0, len, v->mixer.lastOutputHasTimeline(), v->mixer.lastOutputTimeline() + offset });
                     analyzer.process (chans, 2, len, &segments);
                 }
+
+                // phase / delay between the first two members (both must have data here)
+                if (v->mixer.getNumMembers() >= 2)
+                {
+                    const auto& a = v->mixer.lastMemberMono (0);
+                    const auto& b = v->mixer.lastMemberMono (1);
+
+                    if ((int) a.size() == n && (int) b.size() == n)
+                        analyzer.pushPhasePair (a.data(), b.data(), n);
+                }
             }
         }
 
@@ -426,6 +436,17 @@ void AnalysisEngine::processVirtuals (juce::int64 now, const SpectrumAverageConf
             }
 
             analyzer.setVirtualInfo (parts.joinIntoString (" + "));
+
+            const auto memberName = [&] (size_t m)
+            {
+                for (const auto& s : slots)
+                    if (s.analyzer != nullptr && s.instanceId == members[m].instanceId)
+                        return s.label;
+
+                return juce::String ("(missing)");
+            };
+
+            analyzer.setPhasePair (memberName (0), members.size() > 1 ? memberName (1) : juce::String(), true);
         }
 
         analyzer.setLiveness (alive, receiving);

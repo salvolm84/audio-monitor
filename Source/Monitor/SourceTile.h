@@ -43,6 +43,10 @@ namespace am
         std::function<void (const juce::String& virtualId)> onEditVirtual, onDeleteVirtual;
         std::function<void (const juce::String& withSourceId)> onNewVirtual;
 
+        /** Editor services: look up another source's analyser / list all sources (id, name). */
+        std::function<std::shared_ptr<SourceAnalyzer> (const juce::String& id)> findAnalyzer;
+        std::function<std::vector<std::pair<juce::String, juce::String>>()> listSources;
+
         void paint (juce::Graphics&) override;
         void mouseDown (const juce::MouseEvent&) override;
         void mouseDrag (const juce::MouseEvent&) override;
@@ -63,8 +67,11 @@ namespace am
         void drawMeters   (juce::Graphics&, juce::Rectangle<int>);
         void drawWaveform (juce::Graphics&, juce::Rectangle<int>);
         void drawSpectrum (juce::Graphics&, juce::Rectangle<int>);
+        void captureReference();
         void drawLoudness (juce::Graphics&, juce::Rectangle<int>);
         void drawScope    (juce::Graphics&, juce::Rectangle<int>);
+        void drawSpectrogram (juce::Graphics&, juce::Rectangle<int>);
+        void drawPhase    (juce::Graphics&, juce::Rectangle<int>);
 
         void drawCorrelationBar (juce::Graphics&, juce::Rectangle<int>);
         void drawTimeAxis (juce::Graphics&, juce::Rectangle<float> plot, juce::Rectangle<float> labels, const TimeView&);
@@ -96,6 +103,11 @@ namespace am
         std::vector<float> rawL, rawR;
         std::vector<LoudnessPoint> loudPoints;
         std::vector<double> spectrumPrefix;
+        std::vector<float> curveLive, curveAvg, curveRef, curveOverlay;
+        SourceSnapshot overlaySnap;
+        std::vector<std::pair<juce::String, juce::String>> overlaySources;   // menu snapshot
+        std::vector<juce::uint8> specColumns, specValid;
+        juce::Image specImage;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SourceTile)
     };
