@@ -19,12 +19,6 @@ jobs:
             exe: ""
             pluginval_zip: pluginval_macOS.zip
             pluginval: ./pluginval.app/Contents/MacOS/pluginval
-          - name: Windows
-            os: windows-latest
-            generator: -A x64   # newest Visual Studio on the runner
-            exe: .exe
-            pluginval_zip: pluginval_Windows.zip
-            pluginval: ./pluginval.exe
 
     defaults:
       run:

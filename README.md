@@ -128,7 +128,7 @@ These need the VST3 versions; elsewhere they simply don't appear.
 ## Build
 
 ```sh
-cmake -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release   # or -G Xcode / Visual Studio
+cmake -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release   # or -G Xcode (macOS only)
 cmake --build build -j
 ```
 
@@ -145,7 +145,7 @@ cmake --build build -j
 | `Tests/reaper/run_live_test.sh` | macOS, REAPER installed and closed. Starts a separate REAPER instance with an empty project (master muted), plays and renders two tracks through AM Relay, and checks REAPER location/identity, sample-accurate timeline alignment under anticipative FX (A + inverted A cancels) and a complete render |
 | `AMBench [n]` | Analysis cost per source |
 | `AMPreview <dir>` | Renders the monitor with simulated relays to PNGs and reports UI paint cost |
-| CI (`.github/workflows/ci.yml`) | macOS universal + Windows builds, the tests above (except the live test) and pluginval at strictness 10 |
+| CI (`.github/workflows/ci.yml`) | macOS universal build, the tests above (except the live test) and pluginval at strictness 10 |
 
 Measured on an M4 Pro: the analysis costs about 0.15–0.2 % of one core per source (phase analysis
 runs only while the Phase view is shown). The UI costs about 0.1–0.4 ms per tile per frame.

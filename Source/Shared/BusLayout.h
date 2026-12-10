@@ -32,11 +32,7 @@ namespace am::bus
     constexpr int64_t kAliveTimeoutMs   = 3000;       // monitor shows the source as offline
     constexpr int64_t kReclaimTimeoutMs = 10000;      // slot may be reused by a new relay
 
-   #if defined (_WIN32)
-    constexpr const char* kRegionName = "Local\\SLM_AudioMonitorBus_v3";
-   #else
     constexpr const char* kRegionName = "/slm_ambus_v3";   // macOS limits this to 31 chars
-   #endif
 
     enum SlotStatus : uint32_t
     {
